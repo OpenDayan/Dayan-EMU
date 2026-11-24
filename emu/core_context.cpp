@@ -29,6 +29,7 @@ core_context_t::core_context_t(int id, int fdMsg, std::mutex& msgMutex,
 
     // Create top-level execution unit
     top = std::make_unique<DAYAN::exec_unit_t>();
+    perf = std::make_unique<DAYAN::perf_model_t>();
     tensor_context = std::make_unique<DAYAN::tensor_context_t>();
     interrupts = std::make_unique<DAYAN::interrupt_controller_t>(
         [fdMsg, &msgMutex, core_id = id](bool level) {
@@ -219,5 +220,15 @@ void core_context_t::fetch_one(int fdInstReq, int fdInstRsp, std::mutex& fdInstM
         if(v != 1) {
             debugf("Core %d: Warning: Inst %lx Issued %ld times.\n", core_id, inst.inst, v);
         }
+        // 性能模型是发射路径上的被动观测者，不影响 cmodel 的发射决策
+        if(perf) {
+            perf->account_issue(core_id, inst, v);
+        }
+    }
+}
+
+void core_context_t::print_perf_summary() const {
+    if (perf) {
+        perf->print_summary(core_id);
     }
 }

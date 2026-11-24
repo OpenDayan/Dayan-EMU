@@ -23,12 +23,49 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <unistd.h>
+#include <cstring>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 static constexpr size_t kUramBytesPerCore = 1536 * 1024;
 
 #ifndef DAYAN_DEFAULT_QEMU
 #define DAYAN_DEFAULT_QEMU "deps/QEMU/build/dl-riscv64"
 #endif
+// ---- 移植自 perf-first-pass-cycles 分支 ----
+static sigset_t g_stop_signals;
+
+static void setup_stop_signals() {
+    sigemptyset(&g_stop_signals);
+    sigaddset(&g_stop_signals, SIGINT);
+    sigaddset(&g_stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &g_stop_signals, nullptr);
+}
+
+// v4.4k: 标量写 DRAM 计数 —— 由 qemu TCG helper 经 /scalar_count_shm 递增,
+// perf_model 据此按 85cy/次(数据准备) 与 48cy/次(cflush) 计费。
+uint64_t *g_rvtng_scalar_counts = NULL;
+
+static void init_scalar_counts_shm(void) {
+    int fd = shm_open("/scalar_count_shm", O_CREAT | O_RDWR, 0666);
+    if (fd < 0) { perror("shm_open scalar_count_shm"); return; }
+    if (ftruncate(fd, 16) != 0) {
+        perror("ftruncate scalar_count_shm"); close(fd); return;
+    }
+    g_rvtng_scalar_counts = (uint64_t *)mmap(NULL, 16, PROT_READ | PROT_WRITE,
+                                             MAP_SHARED, fd, 0);
+    if (g_rvtng_scalar_counts == MAP_FAILED) {
+        perror("mmap scalar_count_shm"); g_rvtng_scalar_counts = NULL;
+    } else {
+        g_rvtng_scalar_counts[0] = 0;
+        g_rvtng_scalar_counts[1] = 0;
+    }
+    close(fd);
+    printf("scalar_count_shm: %p (data_prep writes, cflush writes)\n",
+           (void*)g_rvtng_scalar_counts);
+}
+
 
 /*
  * ClusterMMU config sync (qemu-MMU extension).  The QEMU front end is
@@ -129,6 +166,8 @@ static void mmu_config_sync_loop(std::vector<std::unique_ptr<core_context_t>>* c
 }
 
 int main(int argc, char** argv) {
+    setup_stop_signals();
+    init_scalar_counts_shm();
     int fdMsg, fdInstReq, fdInstRsp;
     // Note: fdMsg and the instruction request/response pair are shared IPC channels.
     // Serialize each instruction fetch transaction so request/response ordering stays intact.
@@ -251,6 +290,11 @@ int main(int argc, char** argv) {
         snprintf(uram_shm_name, sizeof(uram_shm_name), "/uram_shm_%d", i);
         uram[i] = (uint8_t *)backend_get_shm_ptr(uram_shm_name,
                                                 kUramBytesPerCore);
+        // v4.4h: URAM 复位清零（模拟 RTL 上电状态）—— shm 复用会残留旧数据,
+        // mat 读 tile padding 区（未写部分）会得到垃圾值
+        if(uram[i]) {
+            std::memset(uram[i], 0, kUramBytesPerCore);
+        }
         if(uram[i] == nullptr) {
             fprintf(stderr, "Error: Failed to create URAM for core %d\n", i);
             throw std::runtime_error("Failed to create URAM");
@@ -329,6 +373,20 @@ int main(int argc, char** argv) {
     }
 
     debugf("Main: All %d cores initialized and started\n", num_cores);
+
+    // 收到 SIGINT/SIGTERM 时转储性能摘要
+    std::thread perf_signal_thread([&cores]() {
+        int signal_number = 0;
+        sigwait(&g_stop_signals, &signal_number);
+        fprintf(stderr, "[perf] signal %d received, dumping performance summary...\n",
+                signal_number);
+        for (const auto& core : cores) {
+            core->print_perf_summary();
+        }
+        fflush(stderr);
+        std::_Exit(0);
+    });
+    perf_signal_thread.detach();
 
     // Mirror QEMU's ClusterMMU config onto the tensor-side mmu_t
     // instances (additive; see mmu_config_sync_loop above).

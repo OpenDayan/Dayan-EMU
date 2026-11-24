@@ -55,7 +55,7 @@ $(BUILD_DIR)/resource_scheduler_test: resource_scheduler_test.cpp ../emu/resourc
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/resource_scheduler.cpp ../utils/interrupt.cpp $(LDFLAGS) -o $@
 
-RESOURCE_CORE_SOURCES := ../emu/core_context.cpp ../emu/resource_scheduler.cpp ../emu/mmu.cpp ../emu/lsu.cpp ../emu/mat.cpp ../emu/vec.cpp ../rvt64/rvt64.cpp ../utils/interrupt.cpp
+RESOURCE_CORE_SOURCES := ../emu/core_context.cpp ../emu/resource_scheduler.cpp ../emu/mmu.cpp ../emu/lsu.cpp ../emu/mat.cpp ../emu/vec.cpp ../rvt64/rvt64.cpp ../utils/interrupt.cpp ../emu/perf_model.cpp
 $(BUILD_DIR)/resource_integration_test: resource_integration_test.cpp $(RESOURCE_CORE_SOURCES) $(wildcard ../include/*.hpp) $(MMU_CORE_OBJ)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< $(RESOURCE_CORE_SOURCES) $(MMU_CORE_OBJ) $(LDFLAGS) -pthread -o $@

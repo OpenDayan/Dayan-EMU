@@ -29,6 +29,7 @@
 #include "tensor_context.hpp"
 #include "interrupt.hpp"
 #include "resource_scheduler.hpp"
+#include "perf_model.hpp"
 
 // Core context class
 class core_context_t {
@@ -45,6 +46,8 @@ public:
     std::unique_ptr<DAYAN::interrupt_controller_t> interrupts;
     std::unique_ptr<DAYAN::MPMCQueue<DAYAN::scoreboard_entry_t, 32>> scoreboard;
     std::unique_ptr<DAYAN::resource_scheduler_t> resource_scheduler;
+    // 性能模型（本次移植新增；上游主干无此组件）
+    std::unique_ptr<DAYAN::perf_model_t> perf;
     std::thread lsu_exec_thread;
     std::thread mat_exec_thread;
     std::thread vec_exec_thread;
@@ -68,6 +71,9 @@ public:
 
     // Fetch one instruction for this core (called from main loop)
     void fetch_one(int fdInstReq, int fdInstRsp, std::mutex& fdInstMutex);
+
+    // Print current performance counters for this core.
+    void print_perf_summary() const;
 
 private:
     ulong issue_global(const dayan_pack_t* inst);

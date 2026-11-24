@@ -51,6 +51,10 @@ typedef struct {
     int fdRsp;
 } dayan_inst_socket_pair_t;
 
+// v4.4k: 标量写 DRAM 计数 (rvt_emulator 侧定义) — 数据准备写 (~85cy/次) 与
+// cflush 写 0x180000000 缓存区 (512 次 ~48cy/次)。perf_model 计费后非干净 kernel 可预测。
+extern uint64_t *g_rvtng_scalar_counts;  // shm [0]=数据准备写, [1]=cflush 写
+
 typedef struct {
     int fd;
 } dayan_msg_socket_t;
@@ -355,6 +359,13 @@ static inline void* frontend_serve_msg_loop(void* arg) {
                                     "frontend memory write address");
             dayan_socket_pop_or_fatal(fdMsg, &size,
                                     "frontend memory write size");
+            // v4.4k: 标量写分类计数 — 0x180000000+ 为 cflush (cache_bypass_flush 512 次),
+            // 其他 DRAM 地址为数据准备写
+            if(addr >= 0x180000000ull) {
+                if (g_rvtng_scalar_counts) g_rvtng_scalar_counts[1]++;
+            } else {
+                if (g_rvtng_scalar_counts) g_rvtng_scalar_counts[0]++;
+            }
             // Write Loop
             while(size) {
                 uint64_t rSz = size < 8 ? size : 8;
