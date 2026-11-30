@@ -25,7 +25,6 @@ LSU_DMA_TEST := $(BUILD_DIR)/lsu_dma_test
 MAT_TEST := $(BUILD_DIR)/mat_test
 QEMU_DIR ?= deps/QEMU
 QEMU_BIN ?= $(QEMU_DIR)/build/dl-riscv64
-QEMU_JOBS ?= 16
 QEMU_ENV := env -u CC -u CXX -u AR -u CFLAGS -u CXXFLAGS \
 	-u CPPFLAGS -u LDFLAGS -u CROSS_COMPILE -u BUILD_TYPE
 # Shared ClusterMMU behavioral core, owned by the QEMU tree and also
@@ -34,7 +33,7 @@ MMU_CORE_SRC := $(QEMU_DIR)/hw/riscv/dayan_mmu_core.c
 MMU_CORE_HDR := $(QEMU_DIR)/include/hw/riscv/dayan_mmu_core.h
 MMU_CORE_OBJ := $(BUILD_DIR)/dayan_mmu_core.o
 
-.PHONY: all clean distclean help test deps qemu force-qemu-build $(SUB_DIRS)
+.PHONY: all clean distclean help test device-tests deps qemu sim emu-bin embedded-libs force-qemu-build $(SUB_DIRS)
 
 # 构建类型: Release（默认） / Debug
 BUILD_TYPE ?= Release
@@ -46,8 +45,9 @@ CXX := $(CROSS_COMPILE)g++
 AR := $(CROSS_COMPILE)ar
 
 # 公共编译选项
-COMMON_CFLAGS := -std=c11 -Wall -Wextra -ffast-math -march=native
-COMMON_CXXFLAGS := -std=c++20 -Wall -Wextra -ffast-math -march=native
+ARCH_FLAGS ?= -march=native
+COMMON_CFLAGS := -std=c11 -Wall -Wextra -ffast-math $(ARCH_FLAGS)
+COMMON_CXXFLAGS := -std=c++20 -Wall -Wextra -ffast-math $(ARCH_FLAGS)
 
 # 编译选项（按构建类型区分）
 ifeq ($(BUILD_TYPE),Debug)
@@ -70,13 +70,28 @@ CPPFLAGS += -DDAYAN_DEFAULT_QEMU=\"$(abspath $(QEMU_BIN))\"
 export CC CXX AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CROSS_COMPILE BUILD_TYPE
 
 # 目标文件列表（将在构建过程中填充）
-OBJ_FILES :=
+OBJ_FILES := $(addprefix $(BUILD_DIR)/,$(notdir $(patsubst %.cpp,%.o,$(wildcard emu/*.cpp rvt64/*.cpp main/*.cpp utils/*.cpp))))
 
 # 默认目标
-all: qemu $(SUB_DIRS) $(MMU_CORE_OBJ) $(BUILD_DIR) $(OUTPUT_DIR)
+all: qemu emu-bin
+
+emu-bin: $(SUB_DIRS) $(MMU_CORE_OBJ) $(BUILD_DIR) $(OUTPUT_DIR)
 	@echo "Linking final executable..."
-	$(CXX) $(BUILD_DIR)/*.o $(LDFLAGS) -o $(OUTPUT_DIR)/$(PROJECT_NAME)
+	$(CXX) $(OBJ_FILES) $(MMU_CORE_OBJ) $(LDFLAGS) -o $(OUTPUT_DIR)/$(PROJECT_NAME)
 	@echo "Build completed: $(OUTPUT_DIR)/$(PROJECT_NAME)"
+
+DAYAN_BASE_DIR ?= deps/dayan-base
+DAYAN_DRIVER := $(abspath $(DAYAN_BASE_DIR))/host/driver
+DAYAN_CFLAGS := -D_GNU_SOURCE -I$(DAYAN_DRIVER) -I$(DAYAN_DRIVER)/hal \
+	-I$(DAYAN_DRIVER)/hal/include -I$(DAYAN_DRIVER)/server \
+	-I$(abspath $(DAYAN_BASE_DIR))/host/include -iquote $(abspath $(DAYAN_BASE_DIR))/device/include
+
+embedded-libs: emu rvt64 utils
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c integration/qemu/tensor.cpp -o $(BUILD_DIR)/embedded-tensor.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(DAYAN_CFLAGS) -c integration/qemu/server.c -o $(BUILD_DIR)/embedded-server.o
+	$(CC) $(CFLAGS) $(DAYAN_CFLAGS) -c integration/qemu/shared_backend.c -o $(BUILD_DIR)/embedded-shared.o
+	$(AR) rcs $(BUILD_DIR)/libDayanEmbedded.a $(BUILD_DIR)/embedded-tensor.o $(BUILD_DIR)/embedded-server.o \
+		$(BUILD_DIR)/embedded-shared.o $(filter-out $(BUILD_DIR)/emu_main.o,$(OBJ_FILES))
 
 $(MMU_CORE_OBJ): $(MMU_CORE_SRC) $(MMU_CORE_HDR)
 	@mkdir -p $(BUILD_DIR)
@@ -87,10 +102,16 @@ test: $(BUILD_DIR) $(MMU_CORE_OBJ)
 	$(LSU_DMA_TEST)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I./include tests/mat_test.cpp emu/mat.cpp utils/interrupt.cpp $(LDFLAGS) -o $(MAT_TEST)
 	$(MAT_TEST)
-	$(MAKE) -C tests BUILD_DIR=../$(BUILD_DIR)/tests QEMU_DIR="$(abspath $(QEMU_DIR))" test
+	$(MAKE) -C tests BUILD_DIR="$(abspath $(BUILD_DIR))/tests" QEMU_DIR="$(abspath $(QEMU_DIR))" test
 
 deps:
-	git submodule update --init --recursive
+	git submodule update --init deps/QEMU deps/dayan-base
+
+sim:
+	./CI/build-sim.sh
+
+device-tests:
+	./CI/build-sim.sh --device-tests $(DEVICE_TESTS)
 
 qemu: $(QEMU_BIN)
 
@@ -106,11 +127,11 @@ $(QEMU_BIN):
 		exit 1; \
 	fi
 	mkdir -p $(QEMU_DIR)/build
-	@if [ ! -f "$(QEMU_DIR)/build/config-host.mak" ]; then \
+	@if [ ! -f "$(QEMU_DIR)/build/build.ninja" ]; then \
 		cd $(QEMU_DIR)/build && $(QEMU_ENV) \
-			../configure --target-list=riscv64-softmmu; \
+			../configure --target-list=riscv64-softmmu --disable-rust; \
 	fi
-	$(QEMU_ENV) $(MAKE) -C $(QEMU_DIR)/build -j$(QEMU_JOBS)
+	$(QEMU_ENV) ninja -C $(QEMU_DIR)/build dl-riscv64
 
 # 创建构建目录
 $(BUILD_DIR):
@@ -122,7 +143,7 @@ $(OUTPUT_DIR):
 # 递归构建子目录
 $(SUB_DIRS): $(BUILD_DIR)
 	@echo "Building $@..."
-	$(MAKE) -C $@ BUILD_DIR=../$(BUILD_DIR)
+	$(MAKE) -C $@ BUILD_DIR="$(abspath $(BUILD_DIR))"
 
 # 清理目标
 clean:
@@ -143,8 +164,10 @@ help:
 	@echo "Available targets:"
 	@echo "  all       - Build the project (default)"
 	@echo "  test      - Build and run unit tests"
+	@echo "  device-tests - Build and run Dayan-base device tests [DEVICE_TESTS='smoke_test']"
 	@echo "  deps      - Initialize git submodules"
 	@echo "  qemu      - Configure and build deps/QEMU"
+	@echo "  sim       - Build and package the complete Dayan simulator"
 	@echo "  clean     - Remove object files and temporary files"
 	@echo "  distclean - Remove all generated files"
 	@echo "  help      - Show this help message"

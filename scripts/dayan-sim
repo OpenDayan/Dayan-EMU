@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Start a Dayan functional simulator for Host Runtime or bare-metal ELF programs."""
+
+import argparse
+import codecs
+from collections import deque
+from contextlib import ExitStack
+import curses
+import ctypes
+import errno
+import fcntl
+from functools import lru_cache
+from itertools import islice
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import unicodedata
+
+sys.dont_write_bytecode = True
+from dayan_gdb_symbols import ELF_HEADER, KernelSymbols
+
+
+BIN = Path(__file__).resolve().parent
+ROOT = BIN.parent
+ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+LIBC = ctypes.CDLL(None, use_errno=True)
+PR_SET_PDEATHSIG = 1
+
+
+def env(*names, default=None):
+    return next((os.environ[name] for name in names if os.environ.get(name)), default)
+
+
+def number(value):
+    try:
+        return int(value, 16 if value.lower().startswith('0x') else 10)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('expected a decimal or hexadecimal integer') from error
+
+
+def version():
+    manifest = BIN / 'VERSION'
+    if manifest.is_file():
+        return manifest.read_text().strip()
+    return 'Dayan functional simulator (source build)'
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    interface = parser.add_mutually_exclusive_group()
+    interface.add_argument('--tui', action='store_const', const='tui', dest='interface',
+                           help='full-screen shell (default on a terminal)')
+    interface.add_argument('--cli', action='store_const', const='cli', dest='interface',
+                           help='plain shell (default with redirected input or output)')
+    interface.add_argument('--run', action='store_const', const='run', dest='interface',
+                           help='run without an interactive shell')
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument('--dayan', action='store_false', dest='fuse_only', default=False,
+                         help='run cmodel and the Dayan server inside QEMU (default)')
+    backend.add_argument('--fuse', action='store_true', dest='fuse_only',
+                         help='expose the XDMA device files for an external server')
+    backend.add_argument('--elf', type=Path, metavar='PATH',
+                         help='execute a bare-metal RISC-V ELF without a Runtime server')
+    parser.add_argument('--socket', default=env('DAYAN_SERVER_SOCKET', default='/tmp/dayan-server.sock'),
+                        help='Host Runtime socket [DAYAN_SERVER_SOCKET]')
+    parser.add_argument('--mount-point', '--fuse-dir', '--device-prefix', '--dma-device-dir',
+                        help='XDMA mount directory for --fuse [SIM_MOUNT_POINT]')
+    parser.add_argument('--firmware', default=env('SIM_DAYAN_FIRMWARE', 'DAYAN_FIRMWARE'),
+                        help='BL1 ELF [SIM_DAYAN_FIRMWARE]')
+    parser.add_argument('--api-elf', default=env('SIM_DAYAN_API_ELF', 'DAYAN_API_ELF'),
+                        help='Device API ELF [SIM_DAYAN_API_ELF]')
+    parser.add_argument('--bootrom', default=env('DAYAN_BOOTROM'), help='BL0 Boot ROM ELF')
+    parser.add_argument('--core-mask', type=number, default=env('SIM_DAYAN_CORE_MASK'),
+                        help='enabled core mask [SIM_DAYAN_CORE_MASK, default: all cores]')
+    parser.add_argument('--timeout-ms', type=number, default=env('SIM_DAYAN_TIMEOUT_MS', default='900000'),
+                        help='startup and Device operation timeout [SIM_DAYAN_TIMEOUT_MS]')
+    parser.add_argument('-c', '--cores', type=number, default=env('NPU_CMODEL_HARTS', default='1'),
+                        help='number of QEMU/cmodel cores [NPU_CMODEL_HARTS, default: 1]')
+    parser.add_argument('--memory-mib', type=number,
+                        default=env('DAYAN_EMU_MEMORY_MIB', 'NPU_CMODEL_MEMORY_MIB', default='4096'),
+                        help='shared DRAM size in MiB [DAYAN_EMU_MEMORY_MIB]')
+    parser.add_argument('--shm-dir', default=env('DAYAN_EMU_SHM_DIR'),
+                        help='parent directory for private DRAM/URAM mappings [DAYAN_EMU_SHM_DIR]')
+    parser.add_argument('--qemu', help='QEMU executable [DAYAN_QEMU]')
+    parser.add_argument('--gdb', default=env('DAYAN_GDB'), help='RISC-V GDB executable for the gdb shell command')
+    parser.add_argument('--perf', action='store_true', help='report estimated tensor cycles on exit [RVT_PERF_ENABLE]')
+    parser.add_argument('-v', '--version', action='version', version=version())
+    args = parser.parse_args()
+    args.start_server = not args.fuse_only and args.elf is None
+    if args.fuse_only:
+        args.qemu = args.qemu or env('DAYAN_QEMU', 'RVTNG_QEMU')
+        args.mount_point = args.mount_point or env('SIM_MOUNT_POINT', 'NPU_DEVICE_PREFIX')
+    else:
+        args.qemu = args.qemu or env('DAYAN_QEMU')
+        if args.mount_point is not None:
+            parser.error('--mount-point requires --fuse')
+    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    args.interface = args.interface or ('tui' if terminal else 'cli')
+    if args.interface == 'tui' and not terminal:
+        parser.error('--tui requires a terminal')
+    if not 1 <= args.cores <= 8:
+        parser.error('--cores must be between 1 and 8')
+    if args.elf and args.cores > 4:
+        parser.error('embedded ELF mode supports 1-4 cores')
+    if args.start_server and args.cores > 4:
+        parser.error('the embedded Dayan server supports 1-4 cores; use --fuse for a larger standalone device')
+    if not args.elf:
+        all_cores = (1 << args.cores) - 1
+        if args.core_mask is None:
+            args.core_mask = all_cores
+        if not 1 <= args.core_mask <= all_cores:
+            parser.error('--core-mask must select existing cores')
+    if not 1 <= args.memory_mib <= (1 << 32) - 1 or not 1 <= args.timeout_ms <= 3600000:
+        parser.error('--memory-mib or --timeout-ms is out of range')
+    return args
+
+
+def find_file(label, explicit, *candidates, executable=False):
+    if explicit:
+        path = shutil.which(explicit) if executable and '/' not in explicit else explicit
+        candidates = (Path(path),) if path else ()
+    for path in candidates:
+        if path.is_file() and (not executable or os.access(path, os.X_OK)):
+            return path.resolve()
+    expected = explicit or candidates[0]
+    raise RuntimeError(f'{label} is missing or unusable ({expected})')
+
+
+def configure(args):
+    name = 'dl-riscv64' if args.fuse_only else 'dl-riscv64-embedded'
+    args.qemu = find_file('QEMU', args.qemu, BIN / name, ROOT / 'deps/QEMU/build' / name, executable=True)
+    if args.elf:
+        args.elf = find_file('Bare-metal ELF', args.elf.expanduser())
+        with args.elf.open('rb') as image:
+            header = image.read(ELF_HEADER.size)
+        if len(header) == ELF_HEADER.size:
+            ident, kind, machine, _, entry, _, _, _, _, _, segments, *_ = ELF_HEADER.unpack(header)
+            if ident[:7] == b'\x7fELF\x02\x01\x01' and kind == 2 and machine == 243 and segments:
+                args.elf_entry = entry
+                return
+        raise RuntimeError(f'Expected a bare-metal RV64 executable ELF: {args.elf}')
+    base = Path(env('DAYAN_BASE_DIR', default=str(ROOT / 'deps/dayan-base'))).expanduser()
+    if args.fuse_only:
+        args.emulator = find_file('dayan-emu', None, BIN / 'dayan-emu', executable=True)
+        args.fusermount = shutil.which('fusermount3') or shutil.which('fusermount')
+        if not args.fusermount:
+            raise RuntimeError('FUSE requires fusermount3')
+    args.bootrom = find_file('BL0 (--bootrom)', args.bootrom, BIN / 'firmware/bootrom.elf',
+                             base / 'device/bl0/bootrom.elf')
+    if args.start_server:
+        for attribute, option, filename in [('firmware', '--firmware', 'npu-os.elf'),
+                                            ('api_elf', '--api-elf', 'npu-os-api.elf')]:
+            setattr(args, attribute, find_file(option, getattr(args, attribute),
+                                               BIN / 'firmware' / filename,
+                                               base / 'build/device' / filename))
+
+
+def lock_path(stack, path):
+    fd = os.open(str(path) + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise RuntimeError(f'Endpoint is owned by another launcher: {path}') from error
+
+
+def mounted(path):
+    # mountinfo also reports disconnected FUSE mounts, where stat(2) fails.
+    with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as entries:
+        for entry in entries:
+            mountpoint = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), entry.split()[4])
+            if mountpoint == str(path):
+                return True
+    return False
+
+
+def reserve_runtime_socket(stack, path):
+    lock_path(stack, path)
+    if path.is_symlink():
+        private = path.readlink()
+        if (private.name == 'server.sock' and private.parent.parent == Path('/tmp') and
+                re.fullmatch(r'dy-sim-[a-z0-9_]{8}', private.parent.name)):
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(0.1)
+                try:
+                    probe.connect(str(path))
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.ECONNREFUSED):
+                        path.unlink()
+                        return
+    if os.path.lexists(path):
+        raise RuntimeError(f'Runtime endpoint already exists: {path}')
+
+
+class Child:
+    def __init__(self, name, command, *, environment=None, interactive=False, terminal=False):
+        self.name = name
+        self.terminal = terminal
+        self.stderr = None
+        parent = os.getpid()
+
+        def stop_with_launcher():
+            if (LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) < 0 or
+                    os.getppid() != parent):
+                os._exit(1)
+
+        with ExitStack() as resources:
+            if terminal:
+                # GDB's console owns the foreground terminal. A separate MI
+                # UI handles symbol imports. Stderr needs a TTY for GDB to
+                # enable TUI, so give diagnostics their own PTY.
+                master, slave = pty.openpty()
+                resources.callback(os.close, slave)
+                mi = resources.enter_context(os.fdopen(master, 'rb', buffering=0))
+                self.input = resources.enter_context(os.fdopen(os.dup(master), 'wb'))
+                tty.setraw(slave)
+                error_master, error_slave = pty.openpty()
+                resources.callback(os.close, error_slave)
+                self.stderr = resources.enter_context(os.fdopen(error_master, 'rb', buffering=0))
+                command = [*command, '--tui', '-ex', f'new-ui mi2 {os.ttyname(slave)}']
+                self.process = subprocess.Popen(command, env=environment, stderr=error_slave,
+                                                preexec_fn=stop_with_launcher)
+                outputs = (mi, self.stderr)
+            else:
+                self.process = subprocess.Popen(command, env=environment, start_new_session=True,
+                                                preexec_fn=stop_with_launcher,
+                                                stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.input = self.process.stdin
+                if self.input:
+                    resources.enter_context(self.input)
+                outputs = (resources.enter_context(self.process.stdout),)
+            self.output_buffers = dict.fromkeys(outputs, b'')
+            self.io = resources.pop_all()
+
+    def lines(self):
+        records = []
+        for stream in select.select(list(self.output_buffers), [], [], 0)[0]:
+            data = os.read(stream.fileno(), 65536)
+            lines = (self.output_buffers[stream] + data).split(b'\n')
+            self.output_buffers[stream] = lines.pop() if data else b''
+            records.extend((stream is self.stderr, line.decode('utf-8', errors='replace').rstrip('\r'))
+                           for line in lines if line)
+        return records
+
+    def send(self, command):
+        if self.process.poll() is None:
+            try:
+                self.input.write((command + '\n').encode())
+                self.input.flush()
+            except BrokenPipeError:
+                pass
+
+    def stop(self):
+        output = []
+        if self.process.poll() is None:
+            self.process.terminate()
+            deadline = time.monotonic() + 3
+            while self.process.poll() is None and time.monotonic() < deadline:
+                output.extend(self.lines())
+                time.sleep(0.02)
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+        output.extend(self.lines())
+        self.io.close()
+        return output
+
+
+class Simulation:
+    def __init__(self, args):
+        self.args = args
+        self.resources = ExitStack()
+        self.log_lines = deque(maxlen=1500)
+        self.log_revision = 0
+        self.log_file = None
+        self.log_path = None
+        self.model = self.debugger = None
+        self.debug_state = 'disconnected'
+        self.model_ready = False
+        self.debug_interrupt = False
+        self.detach_pending = False
+        self.debug_connected = False
+        self.resume_after_symbols = False
+        self.symbol_pause_requested = False
+        self.pending_symbols = deque()
+        self.symbol_imports = {}
+        self.next_gdb_token = 2
+        self.ready = self.finished = False
+        self.exit_status = 0
+        self.state = 'Starting'
+
+    def log(self, label, line):
+        for record in ANSI.sub('', line).splitlines():
+            entry = f'[{label}] {record}'
+            self.log_lines.append(entry)
+            self.log_revision += 1
+            if self.log_file:
+                print(entry, file=self.log_file, flush=True)
+            if self.args.interface != 'tui' and not (self.debugger and self.debugger.terminal):
+                print(entry, flush=True)
+
+    def start(self):
+        configure(self.args)
+        args = self.args
+        # Keep UNIX socket names short, independently of the launch directory.
+        self.run_dir = Path(self.resources.enter_context(tempfile.TemporaryDirectory(prefix='dy-sim-', dir='/tmp')))
+        memory_dir = self.run_dir
+        if args.shm_dir:
+            parent = Path(args.shm_dir).expanduser().resolve()
+            memory_dir = Path(self.resources.enter_context(
+                tempfile.TemporaryDirectory(prefix='dy-sim-', dir=parent)))
+        self.debug_socket = self.run_dir / 'gdb.sock'
+        self.debug_directory = self.run_dir / 'kernel-debug'
+        self.debug_directory.mkdir()
+        self.kernel_symbols = KernelSymbols(self.debug_directory)
+        self.private_socket = self.run_dir / 'server.sock'
+        self.public_socket = None
+        if args.start_server:
+            requested = Path(args.socket).expanduser().absolute()
+            self.public_socket = requested.parent.resolve() / requested.name
+            if len(os.fsencode(self.public_socket)) >= 108:
+                raise RuntimeError(f'UNIX socket path is too long: {self.public_socket}')
+            reserve_runtime_socket(self.resources, self.public_socket)
+
+        if not args.fuse_only:
+            self.mount = None
+        elif args.mount_point:
+            self.mount = Path(args.mount_point).expanduser().resolve()
+            lock_path(self.resources, self.mount)
+            if mounted(self.mount):
+                raise RuntimeError(f'XDMA directory is already mounted: {self.mount}')
+            if not self.mount.exists():
+                self.mount.mkdir()
+                self.resources.callback(self.mount.rmdir)
+            if any(self.mount.iterdir()):
+                raise RuntimeError(f'XDMA directory must be empty: {self.mount}')
+        else:
+            self.mount = self.run_dir / 'xdma'
+            self.mount.mkdir()
+        logs = Path('logs').absolute()
+        logs.mkdir(exist_ok=True)
+        self.log_path = logs / (self.run_dir.name + '.log')
+        self.log_file = self.resources.enter_context(self.log_path.open('x', encoding='utf-8'))
+        backend = 'bare-metal' if args.elf else 'fuse' if args.fuse_only else 'embedded'
+        mask = '' if args.elf else f', mask {args.core_mask:#x}'
+        self.log('sim', f'{backend} backend, {args.cores} cores{mask}, {args.memory_mib} MiB DRAM')
+        if args.elf:
+            self.log('sim', f'ELF {args.elf}, entry {args.elf_entry:#x}')
+        if self.mount:
+            self.log('sim', f'XDMA {self.mount}')
+        self.log('sim', f'DRAM/URAM {memory_dir} | GDB {self.debug_socket} | log {self.log_path}')
+        self.deadline = time.monotonic() + args.timeout_ms / 1000
+        environment = dict(os.environ, DAYAN_EMU_SHM_DIR=str(memory_dir),
+                           DAYAN_KERNEL_DEBUG_DIR=str(self.debug_directory))
+        if args.perf:
+            environment['RVT_PERF_ENABLE'] = '1'
+        environment.pop('DAYAN_EMBEDDED_BAREMETAL', None)
+        if (BIN / 'lib').is_dir():
+            environment['LD_LIBRARY_PATH'] = ':'.join(filter(None, (str(BIN / 'lib'), env('LD_LIBRARY_PATH'))))
+        command = [args.qemu, '-machine', 'dayan-v0',
+                   '-bios', 'none' if args.elf else args.bootrom,
+                   '-nographic', '-monitor', 'none', '-serial', 'stdio',
+                   '-m', str(args.memory_mib),
+                   '-gdb', f'unix:{self.debug_socket},server=on,wait=off']
+        if (BIN / 'qemu-data').is_dir():
+            command += ['-L', BIN / 'qemu-data']
+        if args.elf:
+            self.state = 'Loading ELF'
+            environment['DAYAN_EMBEDDED_BAREMETAL'] = '1'
+            command += ['-smp', str(args.cores), '-device',
+                        json.dumps({'driver': 'loader', 'file': str(args.elf), 'cpu-num': 0})]
+            for core in range(1, args.cores):
+                command += ['-device', f'loader,addr={args.elf_entry:#x},cpu-num={core}']
+        elif args.start_server:
+            self.state = 'Booting BL1'
+            environment.update(DAYAN_EMBEDDED_SOCKET=str(self.private_socket),
+                               DAYAN_EMBEDDED_FIRMWARE=str(args.firmware), DAYAN_EMBEDDED_API=str(args.api_elf),
+                               DAYAN_EMBEDDED_CORE_MASK=str(args.core_mask), DAYAN_EMBEDDED_TIMEOUT=str(args.timeout_ms))
+            command += ['-smp', str(args.cores)]
+        else:
+            environment.update(DAYAN_EMU_IPC_DIR=str(self.run_dir), NPU_DEVICE_PREFIX=str(self.mount),
+                               DAYAN_EMU_MEMORY_MIB=str(args.memory_mib), DAYAN_EMU_MANAGED='1')
+            command = [args.emulator, '-c', str(args.cores), *command]
+        self.model = Child('cmodel/QEMU', command, environment=environment)
+        if self.mount:
+            self.resources.callback(self.unmount)
+        self.environment = environment
+
+    def unmount(self):
+        if mounted(self.mount):
+            subprocess.run([self.args.fusermount, '-uz', self.mount], check=True,
+                           stdout=subprocess.DEVNULL, timeout=5)
+
+    def remove_public_socket(self):
+        if self.public_socket.is_symlink() and self.public_socket.readlink() == self.private_socket:
+            self.public_socket.unlink()
+
+    def drain(self, child):
+        for diagnostic, line in child.lines():
+            if diagnostic:
+                self.log(child.name, line)
+            elif child is self.debugger:
+                self.gdb_output(line)
+            elif child is self.model and line == 'DAYAN_EMU_READY':
+                self.model_ready = True
+            elif self.args.elf and line == 'DAYAN_BAREMETAL_READY':
+                self.ready = True
+                self.state = 'Running ELF'
+                self.log('sim', 'Bare-metal ELF ready.')
+            elif self.args.elf and (result := re.fullmatch(r'DAYAN_BAREMETAL_RESULT (-?[0-9]{1,20})', line)):
+                status = int(result[1])
+                self.exit_status = int(status != 0)
+                self.state = 'Test failed' if status else 'Test passed'
+                self.log('sim', f'{self.state} (result {status}).')
+                if self.args.interface == 'run':
+                    self.finished = True
+            else:
+                self.log(child.name, line)
+                if self.args.start_server and line.startswith('dayan_server: [ready] '):
+                    self.public_socket.symlink_to(self.private_socket)
+                    self.resources.callback(self.remove_public_socket)
+                    self.ready = True
+                    self.state = 'Ready'
+                    self.log('sim', f'Dayan ready. DAYAN_SERVER_SOCKET={shlex.quote(str(self.public_socket))}')
+
+    def tick(self):
+        if self.debug_interrupt:
+            self.debug_interrupt = False
+            self.interrupt_gdb()
+        for child in (self.model, self.debugger):
+            if child is None:
+                continue
+            self.drain(child)
+            status = child.process.poll()
+            if status is None:
+                continue
+            self.drain(child)
+            if child is self.debugger:
+                self.debugger.stop()
+                self.debugger = None
+                self.debug_state = 'disconnected'
+                self.detach_pending = False
+                self.reset_debug_session()
+                self.log('gdb', f'GDB exited ({status})')
+            else:
+                raise RuntimeError(f'{child.name} exited unexpectedly ({status})')
+        # A FUSE lookup can wait on QEMU. Leave device I/O to the server process.
+        if self.mount and not self.ready and self.model_ready and mounted(self.mount):
+            self.ready = True
+            self.state = 'Ready'
+            self.log('sim', f'XDMA ready. Device directory {self.mount}')
+        if not self.ready and time.monotonic() >= self.deadline:
+            raise RuntimeError(f'Startup timed out while {self.state.lower()}')
+        if self.debug_connected:
+            self.load_kernel_symbols()
+
+    def start_gdb(self, *, terminal=False):
+        if not self.ready:
+            self.log('sim', 'Wait for the simulator to be ready before attaching GDB.')
+            return
+        bundled = BIN / 'gdb-multiarch'
+        binary = self.args.gdb or next((name for name in (bundled, 'gdb-multiarch', 'riscv64-unknown-elf-gdb')
+                                        if shutil.which(name)), None)
+        if not binary:
+            self.log('sim', 'Install gdb-multiarch or set --gdb to a RISC-V GDB.')
+            return
+        symbols = self.args.elf or (self.args.firmware if self.args.start_server else self.args.bootrom)
+        command = [binary, '-q', '-nx', '-iex', 'set auto-load off']
+        if not terminal:
+            command.append('--interpreter=mi2')
+        environment = None
+        if binary == bundled:
+            command += [f'--data-directory={BIN / "gdb-data"}']
+            environment = self.environment.copy()
+            if (BIN / 'gdb-python').is_dir():
+                environment['PYTHONHOME'] = str(BIN / 'gdb-python')
+        self.debugger = Child('gdb', [*command, symbols], interactive=True,
+                              environment=environment, terminal=terminal)
+        self.kernel_symbols = KernelSymbols(self.debug_directory)
+        self.reset_debug_session()
+        self.debug_state = 'connecting'
+        for setting in ('confirm off', 'pagination off', 'mi-async on', 'schedule-multiple on',
+                        'breakpoint pending on'):
+            self.debugger.send('-gdb-set ' + setting)
+        sources = BIN / 'firmware/sources'
+        if symbols.parent == BIN / 'firmware' and (sources / 'build-path').is_file():
+            original = json.dumps((sources / 'build-path').read_text().rstrip('\n'), ensure_ascii=False)
+            local = json.dumps(str(sources / 'device'), ensure_ascii=False)
+            self.gdb_command(f'set substitute-path {original} {local}')
+        self.debugger.send(f'1-target-select remote {self.debug_socket}')
+        leave = 'quit' if terminal else ':detach'
+        self.log('gdb', f'Attaching pauses the scalar cores. Use c to resume or {leave} to leave GDB.')
+
+    def run_gdb_tui(self, screen):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            self.log('gdb', 'gdb --tui requires a terminal.')
+            return
+        if screen is not None:
+            curses.endwin()
+        terminal_settings = termios.tcgetattr(sys.stdin)
+        try:
+            self.start_gdb(terminal=True)
+            while self.debugger and not self.finished:
+                self.tick()
+                time.sleep(0.025)
+        finally:
+            termios.tcsetattr(sys.stdin, termios.TCSANOW, terminal_settings)
+            if screen is not None:
+                screen.clearok(True)
+
+    def load_kernel_symbols(self):
+        for record in self.kernel_symbols.new_records():
+            try:
+                command = self.kernel_symbols.symbol_command(record)
+            except (OSError, ValueError) as error:
+                self.log('gdb', f'Cannot import {record.stem} symbols: {error}')
+                record.with_suffix('.ready').touch()
+                continue
+            self.pending_symbols.append((record, command))
+        if self.pending_symbols and self.debug_state == 'running' and not self.symbol_pause_requested:
+            self.resume_after_symbols = True
+            self.symbol_pause_requested = True
+            self.debugger.process.send_signal(signal.SIGINT)
+        if self.debug_state == 'stopped':
+            while self.pending_symbols:
+                record, command = self.pending_symbols.popleft()
+                token = self.next_gdb_token
+                self.next_gdb_token += 1
+                self.symbol_imports[token] = record
+                self.gdb_command(command, token=token)
+            if self.resume_after_symbols and not self.symbol_imports:
+                self.resume_after_symbols = False
+                self.debugger.send('-exec-continue')
+
+    def reset_debug_session(self):
+        (self.debug_directory / 'attached').unlink(missing_ok=True)
+        self.debug_connected = False
+        self.resume_after_symbols = False
+        self.symbol_pause_requested = False
+        self.pending_symbols.clear()
+        self.symbol_imports.clear()
+
+    def gdb_output(self, line):
+        result = re.match(r'^(\d+)\^(done|error)(?:,.*)?$', line)
+        if result and (record := self.symbol_imports.pop(int(result[1]), None)):
+            record.with_suffix('.ready').touch()
+            if result[2] == 'error':
+                self.log('gdb', f'Cannot import {record.stem}: {line}')
+            return
+        if line.startswith('1^connected'):
+            self.debug_state = 'stopped'
+            self.debug_connected = True
+            (self.debug_directory / 'attached').touch()
+            self.log('gdb', 'Connected to QEMU.')
+        elif line.startswith('*stopped'):
+            self.debug_state = 'stopped'
+            if self.symbol_pause_requested:
+                self.symbol_pause_requested = False
+                if 'signal-name="SIGINT"' not in line:
+                    self.resume_after_symbols = False
+            if self.detach_pending:
+                self.leave_gdb()
+        elif line.startswith('*running'):
+            self.debug_state = 'running'
+        elif line.startswith('1^error'):
+            self.debug_state = 'failed'
+        if line.startswith(('~"', '@"', '&"')):
+            try:
+                # GDB/MI uses C escapes, including octal for UTF-8 bytes.
+                output = codecs.escape_decode(line[2:-1].encode())[0].decode(errors='replace')
+            except ValueError:
+                output = line[1:]
+            for record in output.splitlines():
+                self.log('gdb', record)
+        elif line.startswith(('*running', '*stopped', '1^error', '^error')):
+            self.log('gdb', line)
+
+    def leave_gdb(self):
+        if self.debugger:
+            self.reset_debug_session()
+            if self.debug_state == 'running':
+                self.detach_pending = True
+                self.interrupt_gdb()
+            else:
+                self.detach_pending = False
+                self.gdb_command('detach')
+                self.debugger.send('-gdb-exit')
+
+    def gdb_command(self, command, *, token=''):
+        self.debugger.send(f'{token}-interpreter-exec console ' + json.dumps(command, ensure_ascii=False))
+
+    def command(self, line, *, screen=None):
+        command = line.strip()
+        if not command:
+            return
+        if command == ':quit' or (not self.debugger and command in ('q', 'quit', 'exit')):
+            self.finished = True
+        elif command == ':detach' or (self.debugger and command in ('q', 'quit', 'exit')):
+            self.leave_gdb()
+        elif command == 'gdb --tui':
+            if self.debugger:
+                self.log('gdb', 'Use :detach before starting gdb --tui.')
+            else:
+                try:
+                    self.run_gdb_tui(screen)
+                except OSError as error:
+                    self.log('gdb', str(error))
+        elif self.debugger:
+            self.gdb_command(command)
+        elif command == 'gdb':
+            try:
+                self.start_gdb()
+            except OSError as error:
+                self.log('gdb', str(error))
+        elif command in ('v', 'version'):
+            self.log('sim', version())
+        elif command in ('h', 'help'):
+            self.log('sim', 'gdb attaches | gdb --tui opens GDB TUI | v shows versions | q quits')
+        else:
+            self.log('sim', f'Unknown command {command!r}. Type help for commands or gdb to debug.')
+
+    def interrupt_gdb(self):
+        if self.debugger:
+            self.resume_after_symbols = False
+            self.debugger.process.send_signal(signal.SIGINT)
+
+    def shutdown(self):
+        def stop_child(child):
+            for _, line in child.stop():
+                self.log(child.name, line)
+
+        with ExitStack() as cleanup:
+            cleanup.callback(self.resources.close)
+            for child in (self.model, self.debugger):
+                if child:
+                    cleanup.callback(stop_child, child)
+            self.leave_gdb()
+            if self.debugger:
+                deadline = time.monotonic() + 1
+                while self.debugger.process.poll() is None and time.monotonic() < deadline:
+                    self.drain(self.debugger)
+                    time.sleep(0.02)
+
+
+def text_loop(sim):
+    sim.start()
+    interactive = sim.args.interface == 'cli'
+    pending = b''
+    show_prompt = True
+    while not sim.finished:
+        sim.tick()
+        if not interactive or not sim.ready:
+            time.sleep(0.05)
+            continue
+        if show_prompt and sys.stdin.isatty() and sys.stdout.isatty():
+            print('(gdb) ' if sim.debugger else 'sim> ', end='', flush=True)
+            show_prompt = False
+        if not select.select([sys.stdin], [], [], 0.05)[0]:
+            continue
+        data = os.read(sys.stdin.fileno(), 4096)
+        if not data:
+            sim.command(pending.decode(errors='replace'))
+            break
+        records = (pending + data).split(b'\n')
+        pending = records.pop()
+        for record in records:
+            sim.command(record.decode(errors='replace'))
+            show_prompt = True
+            if sim.finished:
+                break
+
+
+def terminal_text(value):
+    value = value.expandtabs()
+    if not value.isprintable():
+        value = ''.join(char for char in value if char.isprintable())
+    return value
+
+
+def terminal_cell_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+
+
+def fit_terminal_text(value, limit, *, tail=False):
+    if limit <= 0:
+        return '', 0
+    value = terminal_text(value)
+    if value.isascii():
+        fitted = value[-limit:] if tail else value[:limit]
+        return fitted, len(fitted)
+
+    cells = count = 0
+    for char in reversed(value) if tail else value:
+        advance = terminal_cell_width(char)
+        if cells + advance > limit:
+            break
+        cells += advance
+        count += 1
+    return (value[len(value) - count:] if tail else value[:count]), cells
+
+
+@lru_cache(maxsize=256)
+def wrap_log_line(value, width):
+    value = terminal_text(value)
+    if value.isascii():
+        return tuple(value[start:start + width] for start in range(0, len(value), width))
+
+    rows = []
+    start = cells = 0
+    for end, char in enumerate(value):
+        advance = terminal_cell_width(char)
+        if cells + advance > width:
+            rows.append(value[start:end])
+            start, cells = end, 0
+        cells += advance
+    rows.append(value[start:])
+    return tuple(rows)
+
+
+def tui(screen, sim):
+    screen.timeout(75)
+    accent = ready_style = curses.A_BOLD
+    if curses.has_colors():
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            accent |= curses.color_pair(1)
+            ready_style |= curses.color_pair(2)
+        except curses.error:
+            pass
+
+    entry = ''
+    history = []
+    history_index = 0
+    scroll = 0
+    log_height = 0
+    last_frame = None
+
+    def draw():
+        nonlocal last_frame, log_height, scroll
+        height, width = screen.getmaxyx()
+        frame = (height, width, sim.state, sim.debug_state, sim.log_revision, entry, scroll)
+        if frame == last_frame:
+            return
+        last_frame = frame
+        screen.erase()
+        margin = 2 if width >= 48 else 0
+        right = width - margin - 1
+
+        def write(row, line, style=0, *, column=margin, tail=False):
+            fitted, cells = fit_terminal_text(line, right - column, tail=tail)
+            if fitted and 0 <= row < height:
+                screen.addstr(row, column, fitted, style)
+            return cells
+
+        try:
+            if height < 4 or right < 8:
+                log_height = 0
+                write(0, 'Dayan cmodel', accent)
+                screen.refresh()
+                return
+
+            title = 'Dayan cmodel'
+            write(0, title, accent)
+            status_column = right - len(sim.state)
+            details = f'{sim.args.cores}c  /  {sim.args.memory_mib} MiB'
+            if sim.debugger:
+                details += f'  /  GDB {sim.debug_state}'
+            if status_column >= margin + len(title) + 2:
+                status_style = ready_style if sim.ready and not sim.exit_status else curses.A_BOLD
+                write(0, sim.state, status_style, column=status_column)
+            else:
+                details = f'{sim.state}  /  {details}'
+            write(1, details)
+
+            full_layout = height >= 11
+            log_start = 4 if full_layout else 2
+            log_end = height - (3 if full_layout else 2)
+            log_height = log_end - log_start
+            # Scroll the rendered rows, including continuations of a message.
+            newest_rows = (line for record in reversed(sim.log_lines)
+                           for line in reversed(wrap_log_line(record, right - margin)))
+            rows = list(islice(newest_rows, scroll + log_height))
+            scroll = min(scroll, max(0, len(rows) - log_height))
+            if full_layout:
+                if sim.args.elf:
+                    write(2, f'ELF  {sim.args.elf.name}')
+                elif sim.ready:
+                    kind, endpoint = (('XDMA', sim.mount) if sim.args.fuse_only else
+                                      ('Runtime', sim.public_socket))
+                    write(2, f'{kind}  {endpoint}')
+                write(3, 'Logs' + ('  /  scrolled' if scroll else ''), curses.A_BOLD)
+                screen.hline(log_end, margin, curses.ACS_HLINE, right - margin, curses.A_DIM)
+
+            for row, line in enumerate(reversed(rows[scroll:]), start=log_start):
+                screen.addstr(row, margin, line)
+
+            prompt_row = height - 2
+            prompt = 'gdb> ' if sim.debugger else 'sim> '
+            input_column = margin + write(prompt_row, prompt, accent)
+            cursor = input_column + write(prompt_row, entry, column=input_column, tail=True)
+            write(height - 1, 'Ctrl-C interrupt   :detach resume   :quit exit' if sim.debugger else
+                  'gdb attach   gdb --tui source   PgUp/PgDn scroll   q quit')
+            screen.move(prompt_row, min(cursor, right))
+            screen.refresh()
+        except curses.error:
+            # A resize can invalidate geometry between getmaxyx() and drawing.
+            last_frame = None
+
+    draw()
+    try:
+        sim.start()
+        while not sim.finished:
+            sim.tick()
+            draw()
+            try:
+                key = screen.get_wch()
+            except curses.error:
+                continue
+            if key in ('\n', '\r', curses.KEY_ENTER):
+                if entry.strip():
+                    history.append(entry)
+                sim.command(entry, screen=screen)
+                entry = ''
+                history_index = len(history)
+            elif key in (curses.KEY_BACKSPACE, '\b', '\x7f'):
+                entry = entry[:-1]
+            elif key in (curses.KEY_UP, curses.KEY_DOWN) and history:
+                delta = -1 if key == curses.KEY_UP else 1
+                history_index = min(len(history), max(0, history_index + delta))
+                entry = history[history_index] if history_index < len(history) else ''
+            elif key == curses.KEY_PPAGE:
+                scroll += log_height
+            elif key == curses.KEY_NPAGE:
+                scroll = max(0, scroll - log_height)
+            elif key == curses.KEY_RESIZE:
+                last_frame = None
+            elif isinstance(key, str) and key.isprintable():
+                entry += key
+    finally:
+        sim.finished = True
+
+
+def main():
+    args = parse_args()
+    sim = Simulation(args)
+
+    def stop(signum, _frame):
+        if signum == signal.SIGINT and sim.debugger and not sim.finished:
+            # Foreground GDB receives terminal Ctrl-C directly.
+            if not sim.debugger.terminal:
+                sim.debug_interrupt = True
+        else:
+            sim.finished = True
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        if args.interface == 'tui':
+            curses.wrapper(tui, sim)
+        else:
+            text_loop(sim)
+    except (OSError, RuntimeError, curses.error) as error:
+        print(f'dayan-sim: {error}', file=sys.stderr)
+        if sim.log_path:
+            print(f'See {sim.log_path}', file=sys.stderr)
+        sim.exit_status = 1
+    finally:
+        try:
+            sim.shutdown()
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'dayan-sim cleanup: {error}', file=sys.stderr)
+            sim.exit_status = 1
+    return sim.exit_status
+
+
+if __name__ == '__main__':
+    sys.exit(main())

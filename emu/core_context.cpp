@@ -25,23 +25,30 @@ core_context_t::core_context_t(int id, int fdMsg, std::mutex& msgMutex,
                                DAYAN::resource_cluster_t& resource_cluster,
                                size_t dram_size,
                                uint64_t dram_base)
-    : core_id(id), uram(uram), running(true) {
+    : core_context_t(id,
+        [fdMsg, &msgMutex, id](const dayan_commit_t* pkg) {
+            std::lock_guard lock(msgMutex);
+            backend_instruction_commit(fdMsg, id, pkg);
+        },
+        [fdMsg, &msgMutex, id](bool level) {
+            std::lock_guard lock(msgMutex);
+            backend_interrupt_update(fdMsg, id, level);
+        }, dram, uram, cluster_urams, cluster_core_count, resource_cluster,
+        dram_size, dram_base) {}
 
-    // Create top-level execution unit
+core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
+                               DAYAN::interrupt_controller_t::level_callback_t interrupt,
+                               uint8_t* dram, uint8_t* uram, uint8_t *const *cluster_urams,
+                               size_t cluster_core_count, DAYAN::resource_cluster_t& resource_cluster,
+                               size_t dram_size, uint64_t dram_base)
+    : core_id(id), uram(uram) {
+    if (DAYAN::perf_model_t::requested()) {
+        perf = std::make_unique<DAYAN::perf_model_t>();
+    }
     top = std::make_unique<DAYAN::exec_unit_t>();
-    perf = std::make_unique<DAYAN::perf_model_t>();
     tensor_context = std::make_unique<DAYAN::tensor_context_t>();
-    interrupts = std::make_unique<DAYAN::interrupt_controller_t>(
-        [fdMsg, &msgMutex, core_id = id](bool level) {
-            std::lock_guard<std::mutex> lock(msgMutex);
-            backend_interrupt_update(fdMsg, core_id, level);
-        });
-
-    // Register Commit callback (using this core's core_id)
-    top->register_commit_callback([fdMsg, &msgMutex, core_id = id](const dayan_commit_t* pkg) {
-        std::lock_guard<std::mutex> lock(msgMutex);
-        backend_instruction_commit(fdMsg, core_id, pkg);
-    });
+    interrupts = std::make_unique<DAYAN::interrupt_controller_t>(std::move(interrupt));
+    top->register_commit_callback(std::move(commit));
 
     // Create Scoreboard queue
     scoreboard = std::make_unique<
@@ -106,10 +113,24 @@ core_context_t::core_context_t(int id, int fdMsg, std::mutex& msgMutex,
     });
 
     // Start execution threads
-    lsu_exec_thread = std::thread(&DAYAN::lsu_t::execute, lsu.get());
-    mat_exec_thread = std::thread(&DAYAN::mat_t::execute, mat.get());
-    vec_exec_thread = std::thread(&DAYAN::vec_t::execute, vec.get());
-    legacy_exec_thread = std::thread(&DAYAN::rvt64_t::execute, legacy.get());
+    auto execute = [](auto* unit) {
+        try {
+            unit->execute();
+        } catch (const DAYAN::queue_stopped_t&) {
+        }
+    };
+    try {
+        lsu_exec_thread = std::thread(execute, lsu.get());
+        mat_exec_thread = std::thread(execute, mat.get());
+        vec_exec_thread = std::thread(execute, vec.get());
+        legacy_exec_thread = std::thread(execute, legacy.get());
+    } catch (...) {
+        stop();
+        for (auto* thread : {&lsu_exec_thread, &mat_exec_thread, &vec_exec_thread, &legacy_exec_thread}) {
+            if (thread->joinable()) thread->join();
+        }
+        throw;
+    }
 }
 
 ulong core_context_t::issue_global(const dayan_pack_t* inst) {
@@ -137,17 +158,16 @@ ulong core_context_t::issue_global(const dayan_pack_t* inst) {
         return 1;
     }
 
-    if(DAYAN::is_interrupt_tcsr(inst->inst)) {
-        const uint16_t address = (inst->inst >> 13) & 0x3ff;
+    if(const auto address = DAYAN::interrupt_tcsr_offset(inst->inst)) {
         const bool read = ((inst->inst >> 12) & 1) != 0;
         if(read) {
             dayan_commit_t response{};
             response.rd = (inst->inst >> 7) & 0x1f;
-            response.data = interrupts->read(address);
+            response.data = interrupts->read(*address);
             response.timestamp = inst->timestamp;
             top->commit(&response);
         } else {
-            interrupts->write(address, inst->rd);
+            interrupts->write(*address, inst->rd);
         }
         return 1;
     }
@@ -178,12 +198,16 @@ ulong core_context_t::issue_global(const dayan_pack_t* inst) {
     return 0;
 }
 
-// Destructor: Clean up resources
+void core_context_t::stop() {
+    scoreboard->stop();
+    lsu->stop();
+    mat->stop();
+    vec->stop();
+    legacy->stop();
+}
+
 core_context_t::~core_context_t() {
-    // Stop all threads
-    running = false;
-    
-    // Wait for all threads to finish
+    stop();
     if(lsu_exec_thread.joinable()) {
         lsu_exec_thread.join();
     }
@@ -207,23 +231,25 @@ void core_context_t::fetch_one(int fdInstReq, int fdInstRsp, std::mutex& fdInstM
         count = backend_instruction_fetch(fdInstReq, fdInstRsp, core_id, &inst);
     }
     if(count) {
-        // 全局 CSR 先处理一次；只有合法 Resource Produce 写才继续进入目标单元队列。
-        // 非法写不得产生完成事件，否则会错配该单元更早登记的 Produce 描述符。
-        ulong v = issue_global(&inst);
-        if(v == 0) {
-            v = top->issue(&inst);
-        }
-        if(v == 0) {
-            interrupts->raise(DAYAN::interrupt_source_t::instruction_decode_error,
-                              static_cast<uint32_t>(inst.inst));
-        }
-        if(v != 1) {
-            debugf("Core %d: Warning: Inst %lx Issued %ld times.\n", core_id, inst.inst, v);
-        }
-        // 性能模型是发射路径上的被动观测者，不影响 cmodel 的发射决策
-        if(perf) {
-            perf->account_issue(core_id, inst, v);
-        }
+        issue(inst);
+    }
+}
+
+void core_context_t::issue(const dayan_pack_t& inst) {
+    // A rejected Resource Produce must not complete an earlier request.
+    ulong v = issue_global(&inst);
+    if(v == 0) {
+        v = top->issue(&inst);
+    }
+    if(v == 0) {
+        interrupts->raise(DAYAN::interrupt_source_t::instruction_decode_error,
+                          static_cast<uint32_t>(inst.inst));
+    }
+    if(v != 1) {
+        debugf("Core %d: Warning: Inst %lx Issued %ld times.\n", core_id, inst.inst, v);
+    }
+    if (perf) {
+        perf->account_issue(core_id, inst, v);
     }
 }
 

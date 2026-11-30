@@ -7,6 +7,114 @@ Dayan-emu 是 Dayan 的功能级模拟器。它与仓库内定制的
 当前版本支持 1～8 个计算 Core、每 Core 独立 URAM、Core 间 URAM 访问、共享
 DRAM、Tensor Context、Scoreboard 和张量异常/中断上报。
 
+## 一键启动
+
+解压 CI 生成的 `dayan-sim-*-linux-*.tar.gz`，在包内运行 `./dayan-sim`。交互终端默认打开
+TUI，`--cli` 使用纯文本 Shell，`--run` 持续运行并输出日志，适合 CI。三个模式都会直接运行
+QEMU、引导固件和启动 `dayan_server`。显示 `Dayan ready` 后即可从另一个终端运行 Host 算子。
+默认创建单核（1c），每核 URAM 为 768 KiB（`0x0c0000`）。TUI 沿用终端的前景和背景色，
+标题下方显示当前核数和 DRAM 容量。
+长日志按终端宽度换行，可用 Page Up 和 Page Down 翻页。
+
+```sh
+./dayan-sim --run -c 4 --socket /tmp/cmodel-a.sock
+DAYAN_SERVER_SOCKET=/tmp/cmodel-a.sock /path/to/host_operator
+```
+
+默认启动内嵌模式。QEMU、张量执行线程和 `dayan_server` 同进程，并通过 Runtime socket 向外部
+Host 进程提供 DRAM 映射。此模式无需 FUSE，支持 1～4 核，默认 1 核。
+`--fuse` 只启动模拟设备。启动外部 `dayan_server` 时传入 `--uram-size 0xc0000`，
+并以 `--cores-per-cluster` 指定模拟器的核数。
+
+默认 Runtime socket 是 `/tmp/dayan-server.sock`。并行启动时为每个实例指定不同的 `--socket`；
+启动器为每次运行分配独立目录。`--fuse` 模式的默认 XDMA 挂载点是
+`/tmp/dy-sim-*/xdma`，具体路径见启动日志，也可以用 `--mount-point` 指定空目录。
+启动日志保存在当前目录下的 `logs/dy-sim-*.log`。启动器需要 Linux、与构建机兼容
+的 glibc 和 Python 3（含 `curses`）。`--fuse` 还需要 FUSE 3（`/dev/fuse`、`fusermount3` 和挂载权限）。
+
+| 参数 | 环境变量 | 用途 |
+| --- | --- | --- |
+| `--socket PATH` | `DAYAN_SERVER_SOCKET` | Host Runtime socket |
+| `--mount-point PATH` | `SIM_MOUNT_POINT` | `--fuse` 的 QEMU XDMA 设备目录 |
+| `--firmware PATH` | `SIM_DAYAN_FIRMWARE` | BL1 ELF |
+| `--api-elf PATH` | `SIM_DAYAN_API_ELF` | Device API ELF |
+| `--core-mask MASK` | `SIM_DAYAN_CORE_MASK` | server 可用核，默认启用本次创建的全部核 |
+| `--timeout-ms N` | `SIM_DAYAN_TIMEOUT_MS` | 启动和固件操作超时，默认 900000 毫秒 |
+| `-c N` / `--cores N` | `NPU_CMODEL_HARTS` | 本次创建的核数，包内 server 支持 1～4 核，`--fuse` 支持 1～8 核，默认 1 |
+| `--memory-mib N` | `DAYAN_EMU_MEMORY_MIB` | cmodel、QEMU 和 server 共用的 DRAM 容量，默认 4096 MiB |
+| `--shm-dir PATH` | `DAYAN_EMU_SHM_DIR` | DRAM/URAM 映射文件的父目录，默认 `/tmp` |
+| `--bootrom PATH` | `DAYAN_BOOTROM` | QEMU 启动的 BL0 ELF |
+
+命令行优先于环境变量和默认值。固件默认从程序旁的 `firmware/` 读取。`--help` 和
+`--version` 直接打印信息并退出。现有 `dayan-emu` 命令仍可直接运行裸机内核和自定义 QEMU。
+
+### 运行裸机 ELF
+
+`dayan-sim --elf PATH` 将静态链接的 RV64 裸机 ELF 加载到内嵌 QEMU，所有选中的核从 ELF
+入口开始执行。此模式跳过 BL0 和 `dayan_server`，无需 FUSE，默认 1 核，可用 `-c` 选择
+1～4 核。TUI 和 `--cli` 都可以用 `gdb` 或 `gdb --tui` 加载当前 ELF 的符号。
+
+```sh
+make -C deps/dayan-base/device_tests URAM_SIZE=0xc0000 smoke_test
+./build/release/package/dayan-sim --elf deps/dayan-base/build/device_tests/smoke_test/smoke_test.elf
+```
+
+已编译的 ELF 可以直接运行。Dayan-base 的 `DAYAN_TEST` 程序通过共享内存报告控制台输出
+和测试结果。TUI 和 CLI 在测试完成后保留会话供检查，输入 `q` 退出。`--run` 在收到测试
+结果后自动退出，通过返回 0，失败返回 1。
+
+### Device 回归
+
+```sh
+make device-tests
+make device-tests DEVICE_TESTS="smoke_test VEC/vec_vv_int32_add_single_test"
+```
+
+从 Dayan-emu 仓库运行，默认编译并执行 Dayan-base 的全部 `device_tests`。测试使用 1 核
+裸机模式，以 ELF 内的检查和完成邮箱判断成败。每个用例的输出保存在
+`build/release/device-test-runs/`。可用 `DEVICE_TEST_JOBS` 调整运行并发数，
+`DEVICE_TEST_TIMEOUT` 覆盖单个用例在 `meta.json` 中的秒数。
+
+### 性能估算
+
+默认关闭。用 `dayan-sim --perf` 或设置 `RVT_PERF_ENABLE=1` 启用，退出时在模拟器
+日志中查看每核摘要。直接运行 `dayan-emu` 时也可用该环境变量。需要逐条发射记录时加
+`RVT_PERF_TRACE=1`，需要周期性摘要时可设 `RVT_PERF_DUMP_INTERVAL`。
+
+`cycles` 沿用上游 matmul 标定口径，默认取最忙执行单元的累计占用再加固定启动项。
+按地址回绕省略 MAT 供数 DMA 的估算只在 `RVT_PERF_MAT_DMA_DEDUP=1` 时启用。
+`scheduled_cycles` 是模型考虑队列和同步后的预测完成时刻。统计从模拟器启动起按核累计。
+模型在发射路径上旁路计费，不记录 RTL 实际 retire、跨核带宽争用或标量 DRAM 写入，
+也不改变模拟器的执行和数值结果。
+
+### 在 TUI 或 CLI 中调试
+
+固件或裸机 ELF 就绪后输入 `gdb`，内置 GDB 会加载当前 ELF 的符号并连接到本次 QEMU 的私有 Unix socket。
+连接会暂停标量核。之后输入原生 GDB 命令，例如 `info threads`、`break`、`c`、`n` 或 `si`。
+`Ctrl-C` 中断 GDB 中的执行，`:detach` 退出 GDB 并继续运行模拟器，`:quit` 退出整个模拟器。
+`--gdb PATH` 可选择其他支持 RISC-V 的 GDB。发布包附带固件源码，可用 `list` 查看。
+
+需要 GDB 原生源码或汇编窗口时，在模拟器提示符输入 `gdb --tui`。已进入普通 GDB
+会话时，先输入 `:detach`。GDB 暂时接管当前终端，支持 `layout src`、`layout split`、
+`c` 和 `n` 等原生命令，输入 `quit` 返回模拟器。此模式需要交互终端。
+
+算子用 `-g` 编译时，内置 GDB 会按实际 Device 地址自动导入调试信息。首次装载得到
+`k0_` 前缀，后续新装载依次为 `k1_`、`k2_`。例如，算子加载前可输入 `break k0_my_kernel`，
+再执行 `c` 并从 Host 发起任务。加载时调试器会短暂停下完成符号导入，再恢复运行。
+同一次 Device 加载的缓存命中复用原来的编号。算子源文件由编译时的 DWARF 路径定位，
+需要时在 GDB 里用 `set substitute-path` 指向本地源码。
+
+### 构建发布包
+
+在与 `npu-cluster` CI 相同的工具链环境中运行 `make sim` 或 `./CI/build-sim.sh`。脚本构建
+cmodel、两种 QEMU 可执行文件、`dayan_server`、BL0/BL1 和 Device API ELF，运行单元测试，然后
+将模拟器、固件、GDB、Runtime 库和所需的原生动态库打包。可直接运行
+`build/release/package/dayan-sim`，归档及 SHA-256 校验文件位于 `build/dist/`。本地构建可通过
+`DAYAN_BASE_DIR` 指定已有的 Dayan-base 源码树，或用 `JOBS` 调整并行度。
+构建直接使用 `deps/` 下锁定的 QEMU 和 Dayan-base 提交。QEMU 提供内嵌入口和设备对接，
+Dayan-base 提供固件、Server 和算子调试导出。
+设置 `DAYAN_SIM_SMOKE=1` 可在打包前构建并运行一个裸机用例，同时验证内嵌启动、多实例运行和 GDB。
+
 ## 架构
 
 ### QEMU 与 Dayan-emu 分离
@@ -65,7 +173,7 @@ flowchart LR
 | `/tmp/card0_dayan_inst_rsp` | QEMU → Dayan-emu | 返回有效标志、指令、操作数和时间戳 |
 | `/tmp/card0_dayan_msg` | 主要为 Dayan-emu → QEMU | 寄存器提交、中断电平更新；协议也保留内存读写消息 |
 | `/dram_shm_0` | 双方共享 | 4 GiB DRAM，Guest 基地址为 `0x8000_0000` |
-| `/uram_shm_<core>` | 双方共享 | 每 Core 1.5 MiB URAM；Guest 基地址为 `0x0080_0000 + core × 0x0020_0000` |
+| `/uram_shm_<core>` | 双方共享 | 每 Core 768 KiB URAM；Guest 基地址为 `0x0080_0000 + core × 0x0020_0000` |
 
 ClusterMMU 只翻译 ≥ `0x8000_0000`（DRAM 通路）的地址；低 2GiB（URAM 与控制空间）
 恒为直通，页表/FixMap 重映射对其不生效。
@@ -165,9 +273,6 @@ make qemu
 # Dayan-emu Debug 构建：-O0、调试信息和 AddressSanitizer
 make clean
 make BUILD_TYPE=Debug
-
-# 调整 QEMU 并行编译任务数
-make qemu QEMU_JOBS=32
 
 # 使用其他兼容的 QEMU 源码目录或已有可执行文件
 make clean

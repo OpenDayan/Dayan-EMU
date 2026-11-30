@@ -147,6 +147,7 @@ public:
           tensor_context_t* context = nullptr,
           interrupt_controller_t* interrupts = nullptr);
     void execute(void);  // 独占循环
+    void stop() { inst_queue.stop(); }
     void enqueue_context(const dayan_pack_t& inst,
                          const tensor_context_snapshot_t& context);
 

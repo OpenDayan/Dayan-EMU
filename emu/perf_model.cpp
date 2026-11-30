@@ -11,7 +11,7 @@ namespace DAYAN {
 namespace {
 
 static bool is_scoreboard_inst(uint64_t inst) {
-    return (inst & 0xffffe000ull) == 0;
+    return (inst & ~UINT64_C(0x1f80)) == DAYAN_BASE_TCSR_PATTERN;
 }
 
 static uint64_t max_u64(uint64_t a, uint64_t b) {
@@ -206,8 +206,14 @@ static const unsigned kMacroTcsrWidth[32] = {
 
 } // namespace
 
+bool perf_model_t::requested() {
+    const char* setting = std::getenv("RVT_PERF_ENABLE");
+    return setting && *setting && env_is_enabled(setting, false);
+}
+
 perf_model_t::perf_model_t()
-    : enabled(env_is_enabled(std::getenv("RVT_PERF_ENABLE"), false)),
+    : sync_break_chain(env_to_u64(std::getenv("RVT_PERF_SYNC_BREAK_CHAIN"), 1) != 0),
+      lsu_chain_bw_model(env_to_u64(std::getenv("RVT_PERF_LSU_CHAIN_BW"), 0) != 0),
       dump_interval(env_to_u64(std::getenv("RVT_PERF_DUMP_INTERVAL"), 0)),
       trace_enabled(env_is_enabled(std::getenv("RVT_PERF_TRACE"), false)),
       lsu_base_latency(env_to_u64(std::getenv("RVT_PERF_LSU_BASE_LATENCY"), 2240)),
@@ -230,12 +236,6 @@ perf_model_t::perf_model_t()
       macro_elemwise_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_ELEMWISE_PER_ELEM"), 206)),
       macro_elemwise_maxmin_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_MAXMIN_LATENCY"), 2510)),
       macro_broadcast_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_BROADCAST_LATENCY"), 2510)),
-      macro_convert_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_CONVERT_BASE_LATENCY"), 3210)),
-      macro_convert_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_CONVERT_PER_ELEM"), 173)),
-      macro_sfu_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_BASE_LATENCY"), 3210)),
-      macro_sfu_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_PER_ELEM"), 173)),
-      macro_chain_margin(env_to_u64(std::getenv("RVT_PERF_MACRO_CHAIN_MARGIN"), 10)),
-      bar_keeps_macro_chain(env_is_enabled(std::getenv("RVT_PERF_BAR_KEEPS_MACRO_CHAIN"))),
       macro_use_true_cost(env_is_enabled(std::getenv("RVT_PERF_MACRO_TRUE_COST"))),
       macro_true_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_TRUE_BASE"), 100)),
       macro_true_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_TRUE_PER_ELEM"), 0)),
@@ -243,10 +243,18 @@ perf_model_t::perf_model_t()
       // v4.4: noprep 实验证明依赖链宏免费 (silu 5 宏链 3990 vs 单宏 3600, +390/5宏)
       // macro_dep_per_elem=26 (v4.3f) 是数据准备标量写的污染对冲, 已废弃
       macro_dep_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_DEP_PER_ELEM"), 0)),
+      macro_convert_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_CONVERT_BASE_LATENCY"), 3210)),
+      macro_convert_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_CONVERT_PER_ELEM"), 173)),
+      macro_sfu_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_BASE_LATENCY"), 3210)),
+      macro_sfu_per_elem(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_PER_ELEM"), 173)),
+      macro_sfu_exp2_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_EXP2_LATENCY"), 3900)),
+      macro_sfu_recip_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_RECIP_LATENCY"), 3900)),
+      macro_chain_margin(env_to_u64(std::getenv("RVT_PERF_MACRO_CHAIN_MARGIN"), 10)),
+      bar_keeps_macro_chain(env_is_enabled(std::getenv("RVT_PERF_BAR_KEEPS_MACRO_CHAIN"))),
+      lsu_chain_factor(env_to_u64(std::getenv("RVT_PERF_LSU_CHAIN_FACTOR"), 82)),
       // v4.5: 默认 90 — RTL 实测交替慢 37% (原 55 偏低), 但全禁用(100)会破坏
       // elem_mul; 扫描 55..100 后 90 在 28 kernel 上 MAE/坏点数均为最优。见 hpp 注释。
       lsu_alt_factor(env_to_u64(std::getenv("RVT_PERF_LSU_ALT_FACTOR"), 90)),
-      lsu_chain_factor(env_to_u64(std::getenv("RVT_PERF_LSU_CHAIN_FACTOR"), 82)),
       lsu_dma_chain_chunks(env_to_u64(std::getenv("RVT_PERF_LSU_CHAIN_CHUNKS"), 64)),
       // v4.6: 真值两参数 DMA 模型 (RVT_PERF_LSU_DMA_MODEL=2 启用), 见 hpp 注释与
       // docs/dayan_base_dual_end.md §三点六。默认 1 = 保持 v4.5 行为。
@@ -287,11 +295,7 @@ perf_model_t::perf_model_t()
       tcsr_latency(env_to_u64(std::getenv("RVT_PERF_TCSR_LATENCY"), 23)),
       tcsr_write_latency(env_to_u64(std::getenv("RVT_PERF_TCSR_WRITE_LATENCY"), 2)),
       tcsr_read_latency(env_to_u64(std::getenv("RVT_PERF_TCSR_READ_LATENCY"), 56)),
-      scalar_write_cycles(env_to_u64(std::getenv("RVT_PERF_SCALAR_WRITE_CYCLES"), 83)),
-      cflush_write_cycles(env_to_u64(std::getenv("RVT_PERF_CFLUSH_WRITE_CYCLES"), 32)),
       scoreboard_latency(env_to_u64(std::getenv("RVT_PERF_SCOREBOARD_LATENCY"), 2)),
-      macro_sfu_exp2_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_EXP2_LATENCY"), 3900)),
-      macro_sfu_recip_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_SFU_RECIP_LATENCY"), 3900)),
       macro_reduce_base_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_REDUCE_BASE_LATENCY"), 310)),
       macro_reduce_index_latency(env_to_u64(std::getenv("RVT_PERF_MACRO_REDUCE_INDEX_LATENCY"), 1000)),
       macro_elems_per_cycle(min_nonzero(env_to_u64(std::getenv("RVT_PERF_MACRO_ELEMS_PER_CYCLE"), 4))),
@@ -311,7 +315,7 @@ perf_model_t::perf_model_t()
       kernel_launch_v2(env_is_enabled(std::getenv("RVT_PERF_KERNEL_LAUNCH_V2")) &&
                        std::getenv("RVT_PERF_KERNEL_LAUNCH_V2") != nullptr),
       kernel_launch_cycles(env_to_u64(std::getenv("RVT_PERF_KERNEL_LAUNCH_CYCLES"), 2600)),
-      mat_dma_dedup(env_is_enabled(std::getenv("RVT_PERF_MAT_DMA_DEDUP"))),
+      mat_dma_dedup(env_is_enabled(std::getenv("RVT_PERF_MAT_DMA_DEDUP"), false)),
       matmul_onetime(env_to_u64(std::getenv("RVT_PERF_MATMUL_ONETIME"), 0)),
       matmul_gen3_relief(env_to_u64(std::getenv("RVT_PERF_MATMUL_GEN3_RELIEF"), 0)),
       fixed_startup(env_to_u64(std::getenv("RVT_PERF_FIXED_STARTUP"), 22684)),
@@ -319,18 +323,14 @@ perf_model_t::perf_model_t()
       shared_uram_enabled(env_is_enabled(std::getenv("RVT_PERF_SHARED_URAM_ENABLE"))),
       shared_uram_bytes_per_cycle(min_nonzero(env_to_u64(std::getenv("RVT_PERF_SHARED_URAM_BYTES_PER_CYCLE"), 16))),
       // v4.5.4: 是否对 lsu_dma 再单独计一次 shared_uram 占用 (默认 0 = 不重复计费)
-      shared_uram_lsu(env_to_u64(std::getenv("RVT_PERF_SHARED_URAM_LSU"), 0) != 0),
-      // v4.5.9: 同步点断链 —— 转**默认开启**。
-      // 依据 (各 6 次重复采样后的 RTL 均值, docs/dayan_base_dual_end.md §三点二十):
-      //   add_fp32_vec   RTL run->E = 3334 +- 187 (模型 3218 = 0.965x, 在分布内)
-      //   add_fp32_macro RTL run->E = 3870 +- 110 (模型 3188 = 0.824x, 低于最小值)
-      //   真实差异 536 拍 (不是单次采样的 1019) —— macro 逐条 wait, 两条 D2U 无法重叠。
-      // 开断链后: vec 3491 (1.047x) / macro 3734 (0.965x) => 最大误差 17.6% -> 4.7%。
-      // 若按**单次**采样 (vec 3188 / macro 4207) 判断会得出相反结论 —— 见 §三点二十。
-      // 注意: 只对带 SYNC 标记的轨迹生效, 28-kernel 回归不经过 trace 文件, 完全不受影响。
-      sync_break_chain(env_to_u64(std::getenv("RVT_PERF_SYNC_BREAK_CHAIN"), 1) != 0),
-      // v4.5.8: 链内 DRAM DMA 用 max(传输, 254) 取代 11 档 per_chunk 表
-      lsu_chain_bw_model(env_to_u64(std::getenv("RVT_PERF_LSU_CHAIN_BW"), 0) != 0) {}
+      shared_uram_lsu(env_to_u64(std::getenv("RVT_PERF_SHARED_URAM_LSU"), 0) != 0) {
+    if (mat_v2_phase_x100 < kMatV2PhaseMinX100) {
+        std::fprintf(stderr, "[perf] MAT phase cost %llu is below the hardware minimum %llu\n",
+                     static_cast<unsigned long long>(mat_v2_phase_x100),
+                     static_cast<unsigned long long>(kMatV2PhaseMinX100));
+        mat_v2_phase_x100 = kMatV2PhaseMinX100;
+    }
+}
 
 // v4.5.7: 显式同步点 (dayan_wait_lsu / wait_macro / wait_vec)。
 // 设备侧这些调用会等待未完成的单元工作, 所以**必须打断 DMA 链**;
@@ -789,21 +789,7 @@ uint64_t perf_model_t::estimate_mat_cycles(uint64_t inst) const {
         //     MXFP8 2048^3 (Km=32): 3 825 723 * 54.82% = 2 097 329  vs 2 097 152 -> 1.00008
         //   四组不同数据类型/规模全部吻合到 0.01% 以内。
         //   详见 feishu_intel/feishu_intel_notes.md §5.3。
-        uint64_t phase_x100 = mat_v2_phase_x100;
-        if (phase_x100 < kMatV2PhaseMinX100) {
-            static bool phase_clamped_warned = false;
-            if (!phase_clamped_warned) {
-                phase_clamped_warned = true;
-                std::fprintf(stderr,
-                    "[perf][WARN] MAT_V2_PHASE_X100=%llu < %llu (硬件峰值下界) -> 已钳制。"
-                    "低于该值意味着 MAT 吞吐超过阵列峰值，物理上不可能。"
-                    "见 feishu_intel_notes.md 5.3\n",
-                    (unsigned long long)mat_v2_phase_x100,
-                    (unsigned long long)kMatV2PhaseMinX100);
-            }
-            phase_x100 = kMatV2PhaseMinX100;
-        }
-        const uint64_t phases = cohorts * phase_x100 / 100;
+        const uint64_t phases = cohorts * mat_v2_phase_x100 / 100;
         return mat_v2_base + (DAYAN_MAT_ACC(inst) ? 1u : 0u) +
                phases + cohorts * mat_v2_cohort_overhead;
     }
@@ -1223,10 +1209,6 @@ const char* perf_model_t::unit_name(perf_unit_t unit) {
 }
 
 void perf_model_t::account_issue(int core_id, const dayan_pack_t& inst, uint64_t issued_units) {
-    if (!enabled) {
-        return;
-    }
-
     const perf_bucket_t bucket = classify(inst.inst);
 
     // v4.9: matmul 供数去重 + ONETIME —— 详见 hpp 注释 (报告 §36.1 成对改造)
@@ -1585,24 +1567,8 @@ void perf_model_t::account_issue(int core_id, const dayan_pack_t& inst, uint64_t
     }
 }
 
-// v4.4k: 标量写 DRAM 计数 (qemu TCG helper 递增 shm, emu_main.cpp 创建)
-// shm 布局: [0]=数据准备写 (~85cy/次), [1]=cflush 写 (cache_bypass_flush 512 次 ~48cy/次)
-// 非干净 kernel (含数据准备) 因此可预测: silu_clean 115606 ≈ RTL 114096 ✓
-// 弱定义：正常由 main/emu_main.cpp 提供（读 /scalar_count_shm）；
-// 独立测试与 trace_driver 没有 shm 时退化为 null，标量项按 0 计。
-extern "C" __attribute__((weak)) uint64_t *g_rvtng_scalar_counts = nullptr;
-
 void perf_model_t::print_summary(int core_id) const {
-
-
-    if (!enabled) {
-        return;
-    }
-
     std::lock_guard<std::mutex> lock(mutex);
-    // v4.4k: 标量成本 = 数据准备写 + cflush 写 (RTL 窗口含设备侧标量执行)
-    const uint64_t scalar_writes = g_rvtng_scalar_counts ? g_rvtng_scalar_counts[0] : 0;
-    const uint64_t cflush_writes = g_rvtng_scalar_counts ? g_rvtng_scalar_counts[1] : 0;
     // v5.0: 张量单元并行模型。
     //   旧: max_unit_busy_until() 以 core_time 为起点，把标量/基础指令流与张量单元串行相加，
     //       导致小规格偏小、大规格偏大（实测 -55% / +14%）。
@@ -1621,11 +1587,10 @@ void perf_model_t::print_summary(int core_id) const {
     if (shared_uram_enabled) {
         tensor_max = max_u64(tensor_max, shared_uram.busy_cycles);
     }
+    const uint64_t scheduled_cycles = max_unit_busy_until();
     uint64_t total_cycles = (fixed_startup > 0)
         ? (tensor_max + fixed_startup)
-        : max_unit_busy_until();
-    total_cycles += scalar_writes * scalar_write_cycles
-                  + cflush_writes * cflush_write_cycles;
+        : scheduled_cycles;
 
     // v4.9g: D2U 代数 >= 3 时的一次性阶跃折让（汇总处施加，此时代数已确定）。
     // 依据 (RTL 四点, 同 M=N, 仅 K 变):
@@ -1639,12 +1604,13 @@ void perf_model_t::print_summary(int core_id) const {
     }
 
     std::fprintf(stderr,
-                 "[perf][core %d] inst=%llu cycles=%llu unissued=%llu multi_issued=%llu\n",
+                 "[perf][core %d] inst=%llu cycles=%llu unissued=%llu multi_issued=%llu scheduled_cycles=%llu\n",
                  core_id,
                  static_cast<unsigned long long>(total_instructions),
                  static_cast<unsigned long long>(total_cycles),
                  static_cast<unsigned long long>(unissued_instructions),
-                 static_cast<unsigned long long>(multi_issued_instructions));
+                 static_cast<unsigned long long>(multi_issued_instructions),
+                 static_cast<unsigned long long>(scheduled_cycles));
     for (std::size_t i = 0; i < static_cast<std::size_t>(perf_bucket_t::count); ++i) {
         const auto bucket = static_cast<perf_bucket_t>(i);
         const auto& stat = buckets[i];

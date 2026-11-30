@@ -3,4 +3,7 @@ bin
 *.o
 *.d
 *log
+__pycache__/
+/core
+/core.[0-9]*
 .vscode

@@ -128,17 +128,17 @@ void check_reduction_and_range()
     accept("reduction indices use destination strides", inst, control);
     inst.rs2 += 2;
     accept("index stores still require word alignment", inst, control, false);
-    inst.rs2 = 0x17fffc;
+    inst.rs2 = DAYAN_V0_URAM_SIZE - 4;
     accept("index bounds include destination strides", inst, control, false,
            interrupt_source_t::neovec_uram_store_range);
     inst = macro(0);
     control = {};
     control.dim0 = 2;
-    inst.rd = 0x17fffc;
+    inst.rd = DAYAN_V0_URAM_SIZE - 4;
     accept("offset stores cannot cross context bounds", inst, control, false,
            interrupt_source_t::neovec_uram_store_range);
     inst = macro(0);
-    inst.rs1 = 0x180000;
+    inst.rs1 = DAYAN_V0_URAM_SIZE;
     accept("load bounds remain enforced", inst, control, false,
            interrupt_source_t::neovec_uram_lda_range);
 }

@@ -33,10 +33,9 @@
 namespace {
 
 constexpr uint64_t kDramBase = 0x80000000ull;
-constexpr size_t kUramSize = 1024 * 1024;
-constexpr size_t kTensorUramSize = 1536 * 1024;
-constexpr uint64_t kTensorUramBase = 0x00800000ull;
-constexpr uint64_t kTensorUramStride = 2ull * 1024ull * 1024ull;
+constexpr size_t kUramSize = DAYAN_V0_URAM_SIZE;
+constexpr uint64_t kTensorUramBase = DAYAN_V0_URAM_BASE;
+constexpr uint64_t kTensorUramStride = DAYAN_V0_URAM_STRIDE;
 constexpr size_t kDramSize = 128 * 1024;
 constexpr size_t kRowBytes = 64;
 
@@ -324,10 +323,10 @@ void test_aligned_transpose(test_lsu_t& lsu, std::vector<uint8_t>& uram,
 
 void test_tensor_uram_windows(std::vector<uint8_t>& dram) {
     std::array<std::vector<uint8_t>, 4> uram = {
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
     };
     std::array<uint8_t*, 4> windows = {
         uram[0].data(), uram[1].data(), uram[2].data(), uram[3].data(),
@@ -357,7 +356,7 @@ void test_tensor_uram_windows(std::vector<uint8_t>& dram) {
                       uram[1].data() + remote_offset));
 
     const uint64_t unmapped_gap =
-        kTensorUramBase + 2 * kTensorUramStride + kTensorUramSize;
+        kTensorUramBase + 2 * kTensorUramStride + kUramSize;
     assert(!lsu.execute_dma_once(&control, unmapped_gap, local_offset,
                                  true, false));
 }
@@ -513,10 +512,10 @@ void test_mmu_page_crossing_translation(std::vector<uint8_t>& uram,
 void test_mmu_translation_before_tensor_window(
     std::vector<uint8_t>& dram) {
     std::array<std::vector<uint8_t>, 4> uram = {
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
-        std::vector<uint8_t>(kTensorUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
+        std::vector<uint8_t>(kUramSize),
     };
     std::array<uint8_t*, 4> windows = {
         uram[0].data(), uram[1].data(), uram[2].data(), uram[3].data(),

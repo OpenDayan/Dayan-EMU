@@ -311,6 +311,7 @@ public:
           interrupt_controller_t* interrupts = nullptr);
     ~vec_t();
     void execute(void);
+    void stop();
     void enqueue_context(const dayan_pack_t& inst,
                          const tensor_context_snapshot_t& context);
 

@@ -207,14 +207,11 @@ void test_bf16_conv2d() {
     copy_to(memory, kBBase + 32, pack_u16({0x40e0, 0x4100}));
 
     DAYAN::conv_tcsr_t control{};
-    control.c = 2;
-    control.wi = 2;
-    control.hi = 1;
-    control.wo = 2;
-    control.ho = 1;
-    control.wk = 1;
-    control.hk = 1;
-    control.co = 2;
+    // Conv TCSR dimensions encode the element count minus one.
+    control.c = 1;
+    control.wi = 1;
+    control.wo = 1;
+    control.co = 1;
     control.wiStride = 32;
     control.hiStride = 64;
     control.wkStride = 32;
@@ -285,14 +282,14 @@ void test_bf16_conv2d_layout() {
     }
 
     DAYAN::conv_tcsr_t control{};
-    control.c = ciCount;
-    control.wi = wiCount;
-    control.hi = hiCount;
-    control.wo = woCount;
-    control.ho = hoCount;
-    control.wk = wkCount;
-    control.hk = hkCount;
-    control.co = coCount;
+    control.c = ciCount - 1;
+    control.wi = wiCount - 1;
+    control.hi = hiCount - 1;
+    control.wo = woCount - 1;
+    control.ho = hoCount - 1;
+    control.wk = wkCount - 1;
+    control.hk = hkCount - 1;
+    control.co = coCount - 1;
     control.wiStride = 16;
     control.hiStride = 96;
     control.wkStride = 64;
@@ -350,14 +347,7 @@ void test_paired_scaled_conv2d() {
     copy_to(memory, kAScaleBase, {0x7f, 0x80});
 
     DAYAN::conv_tcsr_t control{};
-    control.c = channels;
-    control.wi = 1;
-    control.hi = 1;
-    control.wo = 1;
-    control.ho = 1;
-    control.wk = 1;
-    control.hk = 1;
-    control.co = 1;
+    control.c = channels - 1;
     control.wiStride = 64;
     control.hiStride = 64;
     control.wkStride = 64;

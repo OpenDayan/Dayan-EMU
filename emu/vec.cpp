@@ -16,7 +16,6 @@
 
 #include "common.hpp"
 #include "dayan_decoder.hpp"
-#include "swizzle.hpp"
 #include "utils.hpp"
 #include "vec.hpp"
 #include "resource_scheduler.hpp"
@@ -39,7 +38,6 @@ namespace {
 
 constexpr uint64_t VEC_CONTROL_DYNAMIC = 1ull << 40;
 constexpr uint64_t VEC_CONTROL_VALID_MASK = (1ull << 41) - 1;
-constexpr uint64_t VEC_URAM_SIZE = 1536ull * 1024ull;
 constexpr uint64_t VEC_URAM_ADDRESS_MASK = (uint64_t{1} << 21) - 1;
 constexpr uint64_t FLEXVEC_URAM_ALIGNMENT = 32;
 constexpr uint64_t FLEXVEC_URAM_GROUP_BYTES = 128;
@@ -164,8 +162,7 @@ static inline uint32_t read_u32(uint8_t* uram, uint64_t addr)
 {
     uint32_t value = 0;
     addr = normalize_uram_addr(addr);
-    addr = swizzle_addr(addr, 0);
-    if(addr + sizeof(value) <= VEC_URAM_SIZE) {
+    if(addr <= DAYAN_V0_URAM_SIZE - sizeof(value)) {
         std::memcpy(&value, uram + addr, sizeof(value));
     }
     return value;
@@ -174,8 +171,7 @@ static inline uint32_t read_u32(uint8_t* uram, uint64_t addr)
 static inline void write_u32(uint8_t* uram, uint64_t addr, uint32_t value)
 {
     addr = normalize_uram_addr(addr);
-    addr = swizzle_addr(addr, 0);
-    if(addr + sizeof(value) <= VEC_URAM_SIZE) {
+    if(addr <= DAYAN_V0_URAM_SIZE - sizeof(value)) {
         std::memcpy(uram + addr, &value, sizeof(value));
     }
 }
@@ -183,7 +179,8 @@ static inline void write_u32(uint8_t* uram, uint64_t addr, uint32_t value)
 static inline bool read_dense_vec(uint8_t* uram, uint64_t addr, vec_lane_t& value)
 {
     addr = normalize_uram_addr(addr);
-    if((addr & (sizeof(uint32_t) - 1)) != 0 || addr > VEC_URAM_SIZE - sizeof(value.u32)) {
+    if((addr & (sizeof(uint32_t) - 1)) != 0 ||
+       addr > DAYAN_V0_URAM_SIZE - sizeof(value.u32)) {
         return false;
     }
     std::memcpy(value.u32.data(), uram + addr, sizeof(value.u32));
@@ -193,7 +190,8 @@ static inline bool read_dense_vec(uint8_t* uram, uint64_t addr, vec_lane_t& valu
 static inline bool write_dense_vec(uint8_t* uram, uint64_t addr, const vec_lane_t& value)
 {
     addr = normalize_uram_addr(addr);
-    if((addr & (sizeof(uint32_t) - 1)) != 0 || addr > VEC_URAM_SIZE - sizeof(value.u32)) {
+    if((addr & (sizeof(uint32_t) - 1)) != 0 ||
+       addr > DAYAN_V0_URAM_SIZE - sizeof(value.u32)) {
         return false;
     }
     std::memcpy(uram + addr, value.u32.data(), sizeof(value.u32));
@@ -1212,9 +1210,20 @@ vec_executer_t::~vec_executer_t()
 void vec_executer_t::start()
 {
     running.store(true, std::memory_order_release);
-    scheduler_thread = std::thread(&vec_executer_t::run, this);
-    for(size_t i = 0; i < thread_count; i++) {
-        worker_threads.emplace_back(&vec_executer_t::worker_loop, this);
+    auto execute = [this](auto method) {
+        try {
+            (this->*method)();
+        } catch (const queue_stopped_t&) {
+        }
+    };
+    try {
+        scheduler_thread = std::thread(execute, &vec_executer_t::run);
+        for(size_t i = 0; i < thread_count; i++) {
+            worker_threads.emplace_back(execute, &vec_executer_t::worker_loop);
+        }
+    } catch (...) {
+        stop();
+        throw;
     }
 }
 
@@ -1223,6 +1232,10 @@ void vec_executer_t::stop()
     if(!running.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    vfork_queue->stop();
+    resp_queue->stop();
+    task_req_queue.stop();
+    task_resp_queue.stop();
     if(scheduler_thread.joinable()) {
         scheduler_thread.join();
     }
@@ -1352,6 +1365,12 @@ void vec_t::enqueue_context(const dayan_pack_t& inst,
 
 vec_t::~vec_t()
 {
+    executer.stop();
+}
+
+void vec_t::stop()
+{
+    issue_queue.stop();
     executer.stop();
 }
 

@@ -18,12 +18,12 @@
 #define __SWIZZLE_H__
 
 #include "utils.hpp"
+#include "hw/riscv/dayan-memory.h"
 
 #include <cstdint>
 
 namespace DAYAN {
 
-static constexpr uint64_t kSwizzleUramBytes = 1536ull * 1024ull;
 static constexpr uint64_t kSwizzleLocalMask = (uint64_t{1} << 10) - 1;
 static constexpr unsigned kSwizzleLocalLsb = 5;
 
@@ -54,10 +54,10 @@ template<unsigned maxMask = 8>
 static inline uint64_t swizzle_addr(uint64_t addr, uint64_t swizzleMBS)
 {
     addr = swizzle_addr_raw<maxMask>(addr, swizzleMBS);
-    if(addr >= 0x800000) {
-        addr -= 0x800000;
+    if(addr >= DAYAN_V0_URAM_BASE) {
+        addr -= DAYAN_V0_URAM_BASE;
     }
-    if(addr >= kSwizzleUramBytes) {
+    if(addr >= DAYAN_V0_URAM_SIZE) {
         debugf("Fault! URAM Overwrite!\n");
         addr = 0;
     }

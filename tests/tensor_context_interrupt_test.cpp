@@ -31,7 +31,7 @@ void test_context_encoding()
 {
     const auto defaults = DAYAN::tensor_context_snapshot_t::defaults();
     const uint64_t expected =
-        (uint64_t{48} << 8) |
+        (uint64_t{24} << 8) |
         (uint64_t{8} << 16) |
         (uint64_t{8} << 26) |
         (uint64_t{1} << 36) |
@@ -52,6 +52,11 @@ void test_context_encoding()
     assert(decoded.uram_range.end() == 7 * DAYAN::URAM_CONTEXT_GRANULE);
     assert(decoded.uram_range.contains(decoded.uram_range.begin(), 32));
     assert(!decoded.uram_range.contains(decoded.uram_range.end(), 1));
+
+    const DAYAN::uram_range_t oversized_window{0, 48};
+    assert(oversized_window.contains(DAYAN_V0_URAM_SIZE - 32, 32));
+    assert(!oversized_window.contains(DAYAN_V0_URAM_SIZE - 32, 64));
+    assert(!oversized_window.contains(DAYAN_V0_URAM_SIZE));
 
     assert(decoded.physical_group(DAYAN::tensor_unit_t::lsu, 0, 16) == 5);
     assert(decoded.physical_group(DAYAN::tensor_unit_t::lsu, 1, 16) == 6);
@@ -121,10 +126,15 @@ void test_decoder_helpers()
     const uint64_t interrupt_read =
         (uint64_t{DAYAN::INTERRUPT_TCSR_UNIT} << 23) |
         (uint64_t{33} << 13) | (uint64_t{1} << 12) | 0x0b;
+    const uint64_t global_interrupt_read =
+        (uint64_t{0x121} << 13) | (uint64_t{1} << 12) | 0x0b;
     assert(DAYAN::is_context_read(context_read));
     assert(DAYAN::is_context_write(context_write));
     assert(DAYAN::is_context_read(resource_context_read));
-    assert(DAYAN::is_interrupt_tcsr(interrupt_read));
+    assert(DAYAN::interrupt_tcsr_offset(interrupt_read) == 33);
+    assert(DAYAN::interrupt_tcsr_offset(global_interrupt_read) == 33);
+    assert(!DAYAN::interrupt_tcsr_offset(global_interrupt_read + (1 << 13)));
+    assert(!DAYAN::interrupt_tcsr_offset(resource_context_read));
     assert(DAYAN::interrupt_source_name(
         DAYAN::interrupt_source_t::instruction_decode_error) ==
         "instruction_decode_error");
@@ -158,7 +168,7 @@ void test_queued_context_snapshot()
     after.context = context.snapshot();
 
     assert(before.context.uram_range.lo == 0);
-    assert(before.context.uram_range.hi == 48);
+    assert(before.context.uram_range.hi == 24);
     assert(before.context.lsu_tmap.base == 0);
     assert(context_write.context_write);
     assert(context_write.context.encode() == updated.encode());

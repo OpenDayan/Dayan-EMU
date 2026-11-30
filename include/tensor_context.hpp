@@ -17,7 +17,9 @@
 #pragma once
 
 #include "dayan-intf.h"
+#include "hw/riscv/dayan-memory.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -80,14 +82,15 @@ struct uram_range_t {
 
     bool contains(uint64_t address, size_t size = 1) const
     {
+        const uint64_t limit = std::min<uint64_t>(end(), DAYAN_V0_URAM_SIZE);
         if(size == 0) {
-            return address >= begin() && address <= end();
+            return address >= begin() && address <= limit;
         }
-        if(address < begin() || address >= end()) {
+        if(address < begin() || address >= limit) {
             return false;
         }
         const uint64_t bytes = static_cast<uint64_t>(size);
-        return bytes <= end() - address;
+        return bytes <= limit - address;
     }
 };
 
@@ -129,7 +132,7 @@ struct tensor_context_snapshot_t {
     static tensor_context_snapshot_t defaults()
     {
         tensor_context_snapshot_t context;
-        context.uram_range = uram_range_t{0, 48};
+        context.uram_range = uram_range_t{0, DAYAN_V0_URAM_SIZE / URAM_CONTEXT_GRANULE};
         context.lsu_tmap = tcsr_map_t{8, 0};
         context.mat_tmap = tcsr_map_t{8, 0};
         context.vec_tmap = tcsr_map_t{1, 0};

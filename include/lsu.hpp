@@ -74,6 +74,7 @@ public:
           uint8_t mmu_port = 0);
     ~lsu_t();
     void execute(void);  // 独占循环
+    void stop() { inst_queue.stop(); }
     void enqueue_context(const dayan_pack_t& inst,
                          const tensor_context_snapshot_t& context);
 

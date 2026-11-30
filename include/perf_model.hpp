@@ -59,6 +59,7 @@ using perf_tcsr_bank_t = std::array<std::array<uint64_t, 32>, 8>;
 
 class perf_model_t {
 public:
+    static bool requested();
     perf_model_t();
 
     void account_issue(int core_id, const dayan_pack_t& inst, uint64_t issued_units);
@@ -100,7 +101,6 @@ public:
     bool lsu_chain_bw_model = false;                // env: RVT_PERF_LSU_CHAIN_BW=1
 
 private:
-    bool enabled = true;
     uint64_t dump_interval = 0;
     bool trace_enabled = false;         // v4: RVT_PERF_TRACE=1 逐条指令时间线 trace
     uint64_t trace_seq = 0;             // v4: trace 序列号
@@ -293,8 +293,6 @@ private:
     uint64_t tcsr_latency = 23;
     uint64_t tcsr_write_latency = 2;        // v4.4i: TCSR 写 fire-and-forget ~2 cy (env: RVT_PERF_TCSR_WRITE_LATENCY)
     uint64_t tcsr_read_latency = 56;        // v4.4i: TCSR 读等响应 ~56 cy (env: RVT_PERF_TCSR_READ_LATENCY)
-    uint64_t scalar_write_cycles = 85;      // v4.4k: 标量写 DRAM (数据准备) ~85 cy/次 (env: RVT_PERF_SCALAR_WRITE_CYCLES)
-    uint64_t cflush_write_cycles = 48;      // v4.4k: cflush 写 (cache_bypass_flush 512 次) ~48 cy/次 (env: RVT_PERF_CFLUSH_WRITE_CYCLES)
     uint64_t scoreboard_latency = 2;        // v4.4g: scoreboard 等待型, 轮询开销 ~2 cy (env: RVT_PERF_SCOREBOARD_LATENCY)
     // reduce (v3.3: 跨规模标定 = per_elem ~107 cy x dim0 x ceil(rows/P))
     // 1D: sum/maxidx 同斜率 ~105-109 cy/elem, 无大固定 base (原 486k/1.6M base 错误)

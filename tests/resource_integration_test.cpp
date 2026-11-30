@@ -42,7 +42,7 @@ public:
         assert(socketpair(AF_UNIX, DAYAN_SOCKET_TYPE, 0, request_) == 0);
         assert(socketpair(AF_UNIX, DAYAN_SOCKET_TYPE, 0, response_) == 0);
         assert(socketpair(AF_UNIX, DAYAN_SOCKET_TYPE, 0, message_) == 0);
-        for(auto& memory : uram_) memory.resize(1536 * 1024);
+        for(auto& memory : uram_) memory.resize(DAYAN_V0_URAM_SIZE);
         dram_.resize(128 * 1024);
         memories_ = {uram_[0].data(), uram_[1].data()};
         for(int i = 0; i < 2; ++i) {

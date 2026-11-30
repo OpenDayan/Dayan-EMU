@@ -18,54 +18,17 @@
 #include "dayan-intf.h"
 #include "core_context.hpp"
 #include <atomic>
+#include <filesystem>
 #include <thread>
 #include <optional>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
-#include <cstring>
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-
-static constexpr size_t kUramBytesPerCore = 1536 * 1024;
 
 #ifndef DAYAN_DEFAULT_QEMU
 #define DAYAN_DEFAULT_QEMU "deps/QEMU/build/dl-riscv64"
 #endif
-// ---- 移植自 perf-first-pass-cycles 分支 ----
-static sigset_t g_stop_signals;
-
-static void setup_stop_signals() {
-    sigemptyset(&g_stop_signals);
-    sigaddset(&g_stop_signals, SIGINT);
-    sigaddset(&g_stop_signals, SIGTERM);
-    pthread_sigmask(SIG_BLOCK, &g_stop_signals, nullptr);
-}
-
-// v4.4k: 标量写 DRAM 计数 —— 由 qemu TCG helper 经 /scalar_count_shm 递增,
-// perf_model 据此按 85cy/次(数据准备) 与 48cy/次(cflush) 计费。
-uint64_t *g_rvtng_scalar_counts = NULL;
-
-static void init_scalar_counts_shm(void) {
-    int fd = shm_open("/scalar_count_shm", O_CREAT | O_RDWR, 0666);
-    if (fd < 0) { perror("shm_open scalar_count_shm"); return; }
-    if (ftruncate(fd, 16) != 0) {
-        perror("ftruncate scalar_count_shm"); close(fd); return;
-    }
-    g_rvtng_scalar_counts = (uint64_t *)mmap(NULL, 16, PROT_READ | PROT_WRITE,
-                                             MAP_SHARED, fd, 0);
-    if (g_rvtng_scalar_counts == MAP_FAILED) {
-        perror("mmap scalar_count_shm"); g_rvtng_scalar_counts = NULL;
-    } else {
-        g_rvtng_scalar_counts[0] = 0;
-        g_rvtng_scalar_counts[1] = 0;
-    }
-    close(fd);
-    printf("scalar_count_shm: %p (data_prep writes, cflush writes)\n",
-           (void*)g_rvtng_scalar_counts);
-}
-
 
 /*
  * ClusterMMU config sync (qemu-MMU extension).  The QEMU front end is
@@ -166,8 +129,6 @@ static void mmu_config_sync_loop(std::vector<std::unique_ptr<core_context_t>>* c
 }
 
 int main(int argc, char** argv) {
-    setup_stop_signals();
-    init_scalar_counts_shm();
     int fdMsg, fdInstReq, fdInstRsp;
     // Note: fdMsg and the instruction request/response pair are shared IPC channels.
     // Serialize each instruction fetch transaction so request/response ordering stays intact.
@@ -289,12 +250,7 @@ int main(int argc, char** argv) {
         char uram_shm_name[64];
         snprintf(uram_shm_name, sizeof(uram_shm_name), "/uram_shm_%d", i);
         uram[i] = (uint8_t *)backend_get_shm_ptr(uram_shm_name,
-                                                kUramBytesPerCore);
-        // v4.4h: URAM 复位清零（模拟 RTL 上电状态）—— shm 复用会残留旧数据,
-        // mat 读 tile padding 区（未写部分）会得到垃圾值
-        if(uram[i]) {
-            std::memset(uram[i], 0, kUramBytesPerCore);
-        }
+                                                DAYAN_V0_URAM_SIZE);
         if(uram[i] == nullptr) {
             fprintf(stderr, "Error: Failed to create URAM for core %d\n", i);
             throw std::runtime_error("Failed to create URAM");
@@ -304,6 +260,22 @@ int main(int argc, char** argv) {
 
     // Convert core count to string (for -smp parameter)
     std::string smp_arg = std::to_string(num_cores);
+    std::string default_qemu = DAYAN_DEFAULT_QEMU;
+    std::string default_bootrom = "../dayan-base/device/bl0/bootrom.elf";
+    if (qemu_arg_start >= argc) {
+        std::error_code error;
+        const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+        if (!error) {
+            const auto directory = executable.parent_path();
+            const auto bundled_qemu = directory / "dl-riscv64";
+            const auto bundled_bootrom = directory / "firmware/bootrom.elf";
+            if (std::filesystem::is_regular_file(bundled_qemu, error) &&
+                std::filesystem::is_regular_file(bundled_bootrom, error)) {
+                default_qemu = bundled_qemu.string();
+                default_bootrom = bundled_bootrom.string();
+            }
+        }
+    }
 
     // Create QEMU child process
     pid_t parentPid = getpid();
@@ -323,8 +295,8 @@ int main(int argc, char** argv) {
         }
         if(qemu_arg_start >= argc) {// Default debug mode (no QEMU arguments provided)
             // Default mode: automatically add -smp parameter
-            execlp(DAYAN_DEFAULT_QEMU, "QEMU_THREAD", "-monitor", "null",
-            "-bios", "../dayan-base/device/bl0/bootrom.elf",
+            execlp(default_qemu.c_str(), "QEMU_THREAD", "-monitor", "null",
+            "-bios", default_bootrom.c_str(),
             "-machine", "dayan-v0", "-nographic", "-m", "4096",
             "-smp", smp_arg.c_str(), "-S", "-s", NULL);
             perror("failed to exec default QEMU backend");
@@ -354,7 +326,34 @@ int main(int argc, char** argv) {
         }
     }
     
-    // Parent process creates server socket
+    const bool perf_enabled = DAYAN::perf_model_t::requested();
+    sigset_t stop_signals;
+    if (perf_enabled) {
+        sigemptyset(&stop_signals);
+        sigaddset(&stop_signals, SIGINT);
+        sigaddset(&stop_signals, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+    }
+    const bool managed = getenv("DAYAN_EMU_MANAGED") != nullptr;
+    if (managed) {
+        // A failed exec or an early QEMU exit must also interrupt a blocked accept().
+        std::thread([qemuPid] {
+            int status;
+            pid_t result;
+            do {
+                result = waitpid(qemuPid, &status, 0);
+            } while (result < 0 && errno == EINTR);
+            if (result < 0) {
+                perror("waitpid QEMU");
+                _exit(EXIT_FAILURE);
+            }
+            const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            fprintf(stderr, "QEMU exited (status %d)\n", code);
+            _exit(code);
+        }).detach();
+    }
+
+    // Connect the instruction and message channels.
     backend_init((int*)&fdMsg, (int*)&fdInstReq, (int*)&fdInstRsp);
     debugf("Main: QEMU Ready!\n");
     
@@ -374,23 +373,27 @@ int main(int argc, char** argv) {
 
     debugf("Main: All %d cores initialized and started\n", num_cores);
 
-    // 收到 SIGINT/SIGTERM 时转储性能摘要
-    std::thread perf_signal_thread([&cores]() {
-        int signal_number = 0;
-        sigwait(&g_stop_signals, &signal_number);
-        fprintf(stderr, "[perf] signal %d received, dumping performance summary...\n",
-                signal_number);
-        for (const auto& core : cores) {
-            core->print_perf_summary();
-        }
-        fflush(stderr);
-        std::_Exit(0);
-    });
-    perf_signal_thread.detach();
+    if (perf_enabled) {
+        std::thread([&cores, stop_signals, qemuPid] {
+            int signal_number;
+            if (sigwait(&stop_signals, &signal_number) == 0) {
+                for (const auto& core : cores) {
+                    core->print_perf_summary();
+                }
+                fflush(stderr);
+                kill(qemuPid, SIGTERM);
+                std::_Exit(0);
+            }
+        }).detach();
+    }
 
     // Mirror QEMU's ClusterMMU config onto the tensor-side mmu_t
     // instances (additive; see mmu_config_sync_loop above).
     std::thread(mmu_config_sync_loop, &cores, &resource_cluster).detach();
+    if (managed) {
+        puts("DAYAN_EMU_READY");
+        fflush(stdout);
+    }
 
     // Main loop: fetch instructions for all cores
     while(1) {

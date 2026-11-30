@@ -27,6 +27,11 @@
 
 namespace DAYAN {
 
+class queue_stopped_t : public std::runtime_error {
+public:
+    queue_stopped_t() : std::runtime_error("queue stopped") {}
+};
+
 template<typename T, size_t Capacity>
 class MPMCQueue {
 public:
@@ -231,7 +236,7 @@ public:
 private:
     void throw_if_stopped_locked_() const {
         if (stopped_) {
-            throw std::runtime_error("queue stopped");
+            throw queue_stopped_t();
         }
     }
 

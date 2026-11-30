@@ -356,7 +356,7 @@ bool run_flexvec_32_byte_alignment()
     req.block_id = 0;
     req.inst_count = pc;
     req.control.epilogue0_end = pc;
-    req.uram_range = uram_range_t{0, 48};
+    req.uram_range = tensor_context_snapshot_t::defaults().uram_range;
     vfork_queue.enqueue(req);
     const vec_resp_t resp = resp_queue.dequeue();
     executer.stop();

@@ -67,6 +67,8 @@ enum class interrupt_source_t : uint16_t {
 };
 
 constexpr uint8_t INTERRUPT_TCSR_UNIT = 5;
+constexpr uint16_t INTERRUPT_TCSR_BASE = 0x100;
+constexpr uint16_t INTERRUPT_TCSR_COUNT = 34;
 constexpr size_t INTERRUPT_RECORD_COUNT = 16;
 
 std::string_view interrupt_source_name(interrupt_source_t source);
@@ -99,10 +101,22 @@ private:
     level_callback_t level_callback_;
 };
 
-inline bool is_interrupt_tcsr(uint64_t inst)
+inline std::optional<uint16_t> interrupt_tcsr_offset(uint64_t inst)
 {
-    return (inst & 0x7f) == 0x0b && ((inst >> 27) & 0x1f) == 0 &&
-        ((inst >> 23) & 0x0f) == INTERRUPT_TCSR_UNIT;
+    if((inst & 0x7f) != 0x0b || ((inst >> 27) & 0x1f) != 0) {
+        return std::nullopt;
+    }
+    const uint8_t unit = (inst >> 23) & 0x0f;
+    const uint16_t address = (inst >> 13) & 0x3ff;
+    if(unit == 0 && address >= INTERRUPT_TCSR_BASE &&
+       address < INTERRUPT_TCSR_BASE + INTERRUPT_TCSR_COUNT) {
+        return address - INTERRUPT_TCSR_BASE;
+    }
+    // Older binaries used a dedicated unit with zero-based addresses.
+    if(unit == INTERRUPT_TCSR_UNIT) {
+        return address;
+    }
+    return std::nullopt;
 }
 
 } // namespace DAYAN

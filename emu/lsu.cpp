@@ -29,11 +29,7 @@
 
 namespace DAYAN {
     namespace {
-        constexpr uint64_t kUramSize = 1536ull * 1024ull;
-        constexpr uint64_t kTensorUramBase = 0x00800000ull;
-        constexpr uint64_t kTensorUramStride = 2ull * 1024ull * 1024ull;
-        constexpr uint64_t kUramAddressMask = kTensorUramStride - 1;
-        constexpr uint64_t kTensorUramBytes = 1536ull * 1024ull;
+        constexpr uint64_t kUramAddressMask = DAYAN_V0_URAM_STRIDE - 1;
         constexpr uint64_t kLogicalRowBytes = 64;
         constexpr uint64_t kUramPortBytes = 32;
         constexpr uint64_t kMmuMinPageSize = MMU_PAGE_OFFSET_MASK + 1;
@@ -76,7 +72,7 @@ namespace DAYAN {
         bool load_table_entry(const uint8_t* uram, uint64_t table_base,
                               uint64_t index, uint64_t* value) {
             const uint64_t offset = table_base + index * sizeof(uint64_t);
-            if(offset > kUramSize - sizeof(uint64_t)) {
+            if(offset > DAYAN_V0_URAM_SIZE - sizeof(uint64_t)) {
                 debugf("Fault! DMA address table exceeds URAM!\n");
                 return false;
             }
@@ -87,14 +83,14 @@ namespace DAYAN {
 
     uint8_t* lsu_t::tensor_uram_address(uint64_t addr,
                                         uint64_t size) const {
-        if(!cluster_urams || addr < kTensorUramBase) {
+        if(!cluster_urams || addr < DAYAN_V0_URAM_BASE) {
             return nullptr;
         }
-        const uint64_t relative = addr - kTensorUramBase;
-        const uint64_t core = relative / kTensorUramStride;
-        const uint64_t offset = relative % kTensorUramStride;
-        if(core >= cluster_core_count || offset > kTensorUramBytes ||
-           size > kTensorUramBytes - offset) {
+        const uint64_t relative = addr - DAYAN_V0_URAM_BASE;
+        const uint64_t core = relative / DAYAN_V0_URAM_STRIDE;
+        const uint64_t offset = relative % DAYAN_V0_URAM_STRIDE;
+        if(core >= cluster_core_count || offset > DAYAN_V0_URAM_SIZE ||
+           size > DAYAN_V0_URAM_SIZE - offset) {
             return nullptr;
         }
         return cluster_urams[core] + offset;
