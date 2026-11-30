@@ -118,7 +118,7 @@ Dayan-base 提供固件、Server 和算子调试导出。
 GitLab CI 将构建归档和 SHA-256 文件保存为 30 天的流水线产物。推送版本标签（如 `v0.1.0`）后，
 CI 会将同一份归档和校验文件上传到当前项目的 Package Registry，并把下载链接添加到该标签的
 Release 页面。发布使用内置的 `CI_JOB_TOKEN`。`rvnpu/software/QEMU` 和 `rvnpu/software/dayan-base` 须在各自的
-Job token permissions 中将 `rvnpu/rvtng-cmodel` 加入允许列表，供构建任务拉取子模块。
+Job token permissions 中将 `rvnpu/software/dayan-emu` 加入允许列表，供构建任务拉取子模块。
 如果 `npu-env` 的容器镜像访问受限，也需要在 `npu-env` 项目中授权该构建项目拉取镜像。
 
 ## 架构
