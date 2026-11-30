@@ -100,13 +100,9 @@ public:
         return item;
     }
 
-    // 非阻塞式入队
+    // 不等待队列腾出空间。获取锁后再判断队列是否已满。
     bool try_enqueue(const T& item) {
-        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-
-        if (!lock.owns_lock()) {
-            return false;
-        }
+        std::unique_lock<std::mutex> lock(mutex_);
 
         throw_if_stopped_locked_();
 
@@ -124,11 +120,7 @@ public:
 
     // 非阻塞式入队（移动语义）
     bool try_enqueue(T&& item) {
-        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-
-        if (!lock.owns_lock()) {
-            return false;
-        }
+        std::unique_lock<std::mutex> lock(mutex_);
 
         throw_if_stopped_locked_();
 

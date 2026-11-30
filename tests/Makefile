@@ -51,12 +51,12 @@ $(BUILD_DIR)/mmu_test: mmu_test.cpp ../emu/mmu.cpp ../include/mmu.hpp $(MMU_CORE
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/mmu.cpp $(MMU_CORE_OBJ) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/resource_scheduler_test: resource_scheduler_test.cpp ../emu/resource_scheduler.cpp ../utils/interrupt.cpp ../include/resource_scheduler.hpp ../include/tensor_context.hpp ../include/interrupt.hpp
+$(BUILD_DIR)/resource_scheduler_test: resource_scheduler_test.cpp ../emu/resource_scheduler.cpp ../utils/interrupt.cpp ../include/resource_scheduler.hpp ../include/tensor_context.hpp ../include/interrupt.hpp ../include/thread_safe_queue.h
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/resource_scheduler.cpp ../utils/interrupt.cpp $(LDFLAGS) -o $@
 
 RESOURCE_CORE_SOURCES := ../emu/core_context.cpp ../emu/resource_scheduler.cpp ../emu/mmu.cpp ../emu/lsu.cpp ../emu/mat.cpp ../emu/vec.cpp ../rvt64/rvt64.cpp ../utils/interrupt.cpp ../emu/perf_model.cpp
-$(BUILD_DIR)/resource_integration_test: resource_integration_test.cpp $(RESOURCE_CORE_SOURCES) $(wildcard ../include/*.hpp) $(MMU_CORE_OBJ)
+$(BUILD_DIR)/resource_integration_test: resource_integration_test.cpp $(RESOURCE_CORE_SOURCES) $(wildcard ../include/*.hpp) ../include/thread_safe_queue.h $(MMU_CORE_OBJ)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< $(RESOURCE_CORE_SOURCES) $(MMU_CORE_OBJ) $(LDFLAGS) -pthread -o $@
 
