@@ -2,12 +2,21 @@
 
 #include "dayan_decoder.hpp"
 
+
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 namespace DAYAN {
+// v1.0 可观测性（默认关，只打印）：bucket 普查与 RAW 依赖计数。
+//   RVT_PERF_CENSUS=1 时在 print_summary 末尾打印 [CENSUS]/[RWDEP]；不参与任何计价。
+namespace {
+unsigned long long g_census_bucket[static_cast<std::size_t>(perf_bucket_t::count)] = {};
+const char* const kCensusBucketName[] = {"base_tcsr","scoreboard","lsu_dma","mat_mm","mat_setptr",
+                                        "vec","macro_elem","macro_conv","macro_sfu","macro_reduce","unknown"};
+unsigned long long g_census_dep = 0, g_census_indep = 0, g_census_last_rd = 0;
+} // namespace
 namespace {
 
 static bool is_scoreboard_inst(uint64_t inst) {
@@ -1210,6 +1219,17 @@ const char* perf_model_t::unit_name(perf_unit_t unit) {
 
 void perf_model_t::account_issue(int core_id, const dayan_pack_t& inst, uint64_t issued_units) {
     const perf_bucket_t bucket = classify(inst.inst);
+    ++g_census_bucket[static_cast<std::size_t>(bucket)];
+    {
+        const unsigned long long rd = inst.rd, rs1 = inst.rs1, rs2 = inst.rs2;
+        if (rd || rs1 || rs2) {
+            if ((rs1 && rs1 == g_census_last_rd) || (rs2 && rs2 == g_census_last_rd))
+                ++g_census_dep;
+            else
+                ++g_census_indep;
+            g_census_last_rd = rd;
+        }
+    }
 
     // v4.9: matmul 供数去重 + ONETIME —— 详见 hpp 注释 (报告 §36.1 成对改造)
     if (mat_dma_dedup && bucket == perf_bucket_t::mat_mm) {
@@ -1586,6 +1606,17 @@ void perf_model_t::print_summary(int core_id) const {
     }
     if (shared_uram_enabled) {
         tensor_max = max_u64(tensor_max, shared_uram.busy_cycles);
+    }
+    static const bool census_on = (std::getenv("RVT_PERF_CENSUS") != nullptr);
+    if (census_on) {
+        for (std::size_t bi = 0; bi < static_cast<std::size_t>(perf_bucket_t::count); ++bi) {
+            if (g_census_bucket[bi])
+                std::fprintf(stderr, "[CENSUS] %s=%llu\n", kCensusBucketName[bi], g_census_bucket[bi]);
+        }
+        const unsigned long long tot = g_census_dep + g_census_indep;
+        std::fprintf(stderr, "[RWDEP] dep=%llu indep=%llu ratio=%.4f\n",
+                     g_census_dep, g_census_indep,
+                     tot ? static_cast<double>(g_census_dep) / static_cast<double>(tot) : 0.0);
     }
     const uint64_t scheduled_cycles = max_unit_busy_until();
     uint64_t total_cycles = (fixed_startup > 0)

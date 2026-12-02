@@ -116,6 +116,19 @@ static void mmu_config_sync_loop(std::vector<std::unique_ptr<core_context_t>>* c
                 }
                 break;
             }
+            case 0x5Cu: {   /* SCALAR_WINDOW: trace-only, 不计价 */
+                uint64_t core = 0, seq = 0, c1 = 0, c2 = 0, c3 = 0;
+                if (dayan_socket_pop(fd, &core) != 0) break;
+                if (dayan_socket_pop(fd, &seq) != 0) break;
+                if (dayan_socket_pop(fd, &c1) != 0) break;
+                if (dayan_socket_pop(fd, &c2) != 0) break;
+                if (dayan_socket_pop(fd, &c3) != 0) break;
+                std::fprintf(stderr, "[SCALAR] core=%llu seq=%llu C1=%llu C2=%llu C3=%llu\n",
+                             (unsigned long long)core, (unsigned long long)seq,
+                             (unsigned long long)c1, (unsigned long long)c2,
+                             (unsigned long long)c3);
+                break;
+            }
             default:
                 fprintf(stderr, "MMU config-sync: unknown opcode 0x%llx ignored\n",
                         (unsigned long long)opcode);
@@ -128,7 +141,10 @@ static void mmu_config_sync_loop(std::vector<std::unique_ptr<core_context_t>>* c
     }
 }
 
+extern int profile_load_early(void);
+
 int main(int argc, char** argv) {
+    if (int rc = profile_load_early()) { std::fprintf(stderr, "[PROFILE] aborted rc=%d\n", rc); return rc; }
     int fdMsg, fdInstReq, fdInstRsp;
     // Note: fdMsg and the instruction request/response pair are shared IPC channels.
     // Serialize each instruction fetch transaction so request/response ordering stays intact.
