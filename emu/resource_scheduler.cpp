@@ -16,6 +16,9 @@
 
 #include "resource_scheduler.hpp"
 #include "dayan_decoder.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -37,10 +40,10 @@ void resource_cluster_t::remove(resource_scheduler_t* scheduler)
                       schedulers_.end());
 }
 
-void resource_cluster_t::schedule_all_locked()
+void resource_cluster_t::schedule_all_locked(uint64_t cause)
 {
     for(resource_scheduler_t* scheduler : schedulers_) {
-        scheduler->schedule_locked();
+        scheduler->schedule_locked(cause);
     }
 }
 
@@ -62,8 +65,11 @@ bool resource_cluster_t::clear(uint32_t mask)
 
 resource_scheduler_t::resource_scheduler_t(
     resource_cluster_t& cluster, MPMCQueue<scoreboard_entry_t, 32>& output,
-    interrupt_controller_t* interrupts)
+    interrupt_controller_t* interrupts, [[maybe_unused]] unsigned hart)
     : cluster_(cluster), output_(output), interrupts_(interrupts)
+#if DAYAN_PERF_SIM
+    , hart_(hart)
+#endif
 {
     cluster_.add(this);
 }
@@ -216,7 +222,7 @@ bool resource_scheduler_t::register_wait_locked(
 
 bool resource_scheduler_t::register_produce_locked(
     uint8_t unit, uint64_t value,
-    const tensor_context_snapshot_t& context)
+    const tensor_context_snapshot_t& context, [[maybe_unused]] uint64_t cause)
 {
     produce_entry_t produce;
     const uint8_t output = static_cast<uint8_t>(value);
@@ -242,6 +248,9 @@ bool resource_scheduler_t::register_produce_locked(
             return false;
         }
     }
+#if DAYAN_PERF_SIM
+    produce.trace_cause = cause;
+#endif
     pending_produce_[unit].push_back(produce);
     consume_ready_ = 0;
     return true;
@@ -249,14 +258,14 @@ bool resource_scheduler_t::register_produce_locked(
 
 bool resource_scheduler_t::write(
     uint16_t address, uint64_t value,
-    const tensor_context_snapshot_t& context)
+    const tensor_context_snapshot_t& context, uint64_t cause)
 {
     std::unique_lock<std::mutex> lock(cluster_.mutex_);
     if(address >= RESOURCE_PRODUCE_BASE &&
        address < RESOURCE_PRODUCE_BASE + 16) {
         return register_produce_locked(
             static_cast<uint8_t>(address - RESOURCE_PRODUCE_BASE), value,
-            context);
+            context, cause);
     }
     switch(address) {
     case RESOURCE_WAIT_FREE:
@@ -380,14 +389,20 @@ bool resource_scheduler_t::wait_ready_locked(
 }
 
 bool resource_scheduler_t::reserve_wait_locked(
-    const wait_entry_t& wait, resource_role_t role)
+    const wait_entry_t& wait, resource_role_t role, [[maybe_unused]] uint64_t cause)
 {
     scoreboard_entry_t output{wait.token, static_cast<uint64_t>(role), true,
         wait.wait_free.local | wait.wait_ready.local,
         wait.wait_free.shared | wait.wait_ready.shared};
+#if DAYAN_PERF_SIM
+    output.trace_id = wait.age + 1;
+#endif
     if(!output_.try_enqueue(output)) {
         return false;
     }
+#if DAYAN_PERF_SIM
+    perf::trace_token_enqueue(hart_, output.trace_id, output.token, cause);
+#endif
     ++pending_tokens_;
     for(unsigned index = 0; index < RESOURCE_TABLE_ENTRIES; ++index) {
         local_tokens_[index] += (output.local_resources >> index) & 1;
@@ -420,7 +435,7 @@ void resource_scheduler_t::refill_issue_locked()
     }
 }
 
-void resource_scheduler_t::schedule_locked()
+void resource_scheduler_t::schedule_locked(uint64_t cause)
 {
     refill_issue_locked();
     size_t selected = issue_queue_.size();
@@ -439,7 +454,7 @@ void resource_scheduler_t::schedule_locked()
         }
     }
     if(selected == issue_queue_.size() ||
-       !reserve_wait_locked(issue_queue_[selected], selected_role)) {
+       !reserve_wait_locked(issue_queue_[selected], selected_role, cause)) {
         return;
     }
     issue_queue_.erase(issue_queue_.begin() + selected);
@@ -507,7 +522,11 @@ void resource_scheduler_t::complete_produce(uint8_t unit)
         raise_locked(static_cast<uint16_t>(RESOURCE_PRODUCE_BASE + unit));
         return;
     }
+#if DAYAN_PERF_SIM
+    cluster_.schedule_all_locked(produce.trace_cause);
+#else
     cluster_.schedule_all_locked();
+#endif
 }
 
 void resource_scheduler_t::output_popped(const scoreboard_entry_t& entry)

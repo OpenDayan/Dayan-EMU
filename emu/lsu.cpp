@@ -524,6 +524,7 @@ namespace DAYAN {
             }
 #if DAYAN_PERF_SIM
             if (!perf::await_work(perf::unit_t::lsu)) return;
+            const perf::work_completion_t completion(perf::unit_t::lsu);
 #endif
             // DMA 指令执行
             {

@@ -65,6 +65,9 @@ struct scoreboard_entry_t {
     bool resource = false;
     uint32_t local_resources = 0;
     uint32_t shared_resources = 0;
+#if DAYAN_PERF_SIM
+    uint64_t trace_id = 0;
+#endif
 };
 
 enum class resource_state_t : uint8_t {
@@ -92,7 +95,7 @@ public:
 private:
     friend class resource_scheduler_t;
 
-    void schedule_all_locked();
+    void schedule_all_locked(uint64_t cause = 0);
 
     std::mutex mutex_;
     std::condition_variable wait_space_;
@@ -104,13 +107,14 @@ class resource_scheduler_t {
 public:
     resource_scheduler_t(resource_cluster_t& cluster,
                          MPMCQueue<scoreboard_entry_t, 32>& output,
-                         interrupt_controller_t* interrupts = nullptr);
+                         interrupt_controller_t* interrupts = nullptr,
+                         unsigned hart = 0);
     ~resource_scheduler_t();
 
     bool handles(uint16_t address) const;
     uint64_t read(uint16_t address);
     bool write(uint16_t address, uint64_t value,
-               const tensor_context_snapshot_t& context);
+               const tensor_context_snapshot_t& context, uint64_t cause = 0);
     void complete_produce(uint8_t unit);
     void output_popped(const scoreboard_entry_t& entry);
 
@@ -140,6 +144,9 @@ private:
         bool output_shared = false;
         uint8_t output_index = 0;
         uint8_t consumers = 0;
+#if DAYAN_PERF_SIM
+        uint64_t trace_cause = 0;
+#endif
     };
 
     bool map_mask_locked(uint64_t logical,
@@ -152,14 +159,14 @@ private:
                               const tensor_context_snapshot_t& context,
                               std::unique_lock<std::mutex>& lock);
     bool register_produce_locked(uint8_t unit, uint64_t value,
-                                 const tensor_context_snapshot_t& context);
+                                 const tensor_context_snapshot_t& context, uint64_t cause);
     bool wait_ready_locked(const wait_entry_t& wait,
                            resource_role_t& role) const;
     bool reserve_wait_locked(const wait_entry_t& wait,
-                             resource_role_t role);
+                             resource_role_t role, uint64_t cause);
     bool complete_produce_locked(const produce_entry_t& produce);
     void refill_issue_locked();
-    void schedule_locked();
+    void schedule_locked(uint64_t cause);
     void raise_locked(uint16_t address) const;
     bool in_use_locked(uint32_t mask, bool shared) const;
     resource_entry_t& entry_locked(bool shared, uint8_t index);
@@ -168,6 +175,9 @@ private:
     resource_cluster_t& cluster_;
     MPMCQueue<scoreboard_entry_t, 32>& output_;
     interrupt_controller_t* interrupts_;
+#if DAYAN_PERF_SIM
+    unsigned hart_;
+#endif
     std::array<resource_entry_t, RESOURCE_TABLE_ENTRIES> local_{};
     std::array<std::deque<produce_entry_t>, 16> pending_produce_{};
     std::deque<wait_entry_t> wait_fifo_;

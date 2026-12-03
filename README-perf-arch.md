@@ -26,13 +26,16 @@ flowchart LR
 
 | 入口 | 当前行为 |
 | --- | --- |
-| `dayan_perf_submit` | 先推进已发射预算到该周期，再更新影子寄存器或提交新预算。返回周期填入功能指令包的 `timestamp)。同周期提交按 QEMU 调用顺序处理。 |
+| `dayan_perf_submit` | 先推进已发射预算到该周期，再更新影子寄存器或提交新预算。返回周期填入功能指令包的 `timestamp`。同周期提交按 QEMU 调用顺序处理。 |
 | `dayan_perf_guest_cycle` | 推进到当前计数对应的模拟周期。QEMU 的默认周期计数器读取路径用它返回 `rdcycle`。 |
+| `dayan_perf_instruction_budget` | 在每个 TCG 执行片前同步指令计数。规划时钟取最早一个预算已完成但功能 worker 尚未确认退休的周期。QEMU 最多超前 `clock_lead_cycles`，到达上限后阻塞，worker 确认退休后唤醒。 |
 | `dayan_perf_before_read` | 读式单元 Barrier 与单元 TCSR 读推进到该 hart 相应单元最后一个完成目标，并将推进量计入 `stall_cycles`。QEMU 仍走原有的读响应路径。全局 `SB_GET` 只轮询。 |
 | `dayan_perf_idle` | 所有 vCPU 空闲时，允许推进已提交的 LSU、MAT、VEC、Macro 预算。 |
 | `dayan_perf_pcu_read/write` | 读锁存的 PCU 值，或推进到当前可见指令计数并锁存快照。 |
 
 这些入口由 `perf/perf.cpp` 内的集群实例串行处理。异步 scoreboard token 和 Resource Produce 沿功能路径发布，时间取决于对应 worker 何时通过完成门控。Resource Wait 依赖由功能侧 Resource Scheduler 和固件管理。性能 Scheduler 接收 QEMU 已发射的工作。
+
+规划时钟跟踪 LSU、MAT、VEC 和 Macro 的功能退休。尚无已完成预算等候功能退休时，QEMU 可以继续执行，Scheduler 随已发射指令推进。Barrier 与空闲快进同样遵守已完成预算的超前上限。Host PCU 快照读取已推进的时间，等待功能退休的宿主耗时不会加进 `stall_cycles`。
 
 ## 预算与调度
 
@@ -54,12 +57,12 @@ URAM、外存读、外存写各有一个集群共享带宽池。每个池汇总�
 
 | 单元和入口 | 主阶段和 PCU | 主要近似 |
 | --- | --- | --- |
-| LSU，`perf/model/lsu.cpp` | 每条 DMA 生成一个传输块。按 Tensor Context 把逻辑组映射到物理 TCSR 组，按输入行、padding 和转置后的输出行估算 64 B 外存 beat。D2U、U2D、D2D 分别申请读、写、双向带宽，双向传输周期取读写较大值。U2U 沿用片上代价模型。外存 beat 随传输进度计入 PCU。 | 以指令方向判断外存访问。MMU 重定向、请求对齐、DRAM bank/row 和标量内存流量尚未纳入。 |
-| MAT，`perf/model/mat.cpp` | 每条计算指令生成一个块。相位模型按实际输出 tile 和 K 分块计费，卷积再乘输出高度和滤波器位置数。相位代价按参考区域换算，累加和 cohort 开销计入主阶段。`MAT_EXEC` 按有效计算拍累计。 | 当前 MAT 影子 TCSR 按逻辑组索引。URAM 流量以操作数和输出量估算，逐 bank 仲裁和重读暂未建模。 |
-| VEC，`perf/model/vec.cpp` | 指令字先缓存，有效 `vfork` 才提交。启用 `vec_cpi_x1000` 后，按物理 VEC bank 的 TCSR 维度和循环段展开动态发射数，整个 fork 生成一个主阶段块，周期为 `ceil(动态发射数 × vec_cpi_x1000 / 1000)`，`VEC_ISSUE(0)` 随块进度累计。 | CPI 路径覆盖静态循环和无分支的动态 fork。关闭 CPI 或动态 fork 含分支时，沿用静态指令字逐条估价和记数。URAM 流量为按指令类别估算。 |
-| Macro，`perf/model/macro.cpp` | 逐元素、转换、SFU、归约按元素数和旧模型系数估价。每条生成一个主阶段块，并估算 URAM 流量。 | 采用旧链式与地址依赖近似，影子 TCSR 按逻辑组索引。没有独立启动、尾延迟或 Macro PCU 事件。 |
+| LSU，`perf/model/lsu.cpp` | 每条 DMA 生成一个传输块。按 Tensor Context 把逻辑组映射到物理 TCSR 组，按输入行、padding 和转置后的输出行估算 64 B 外存 beat。D2U、U2D、D2D 分别申请读、写、双向带宽，双向传输周期取读写较大值。U2U 按片上读写字节数和 URAM 共享带宽生成预算，启动、尾延迟由 Scheduler 处理。外存 beat 随传输进度计入 PCU。 | 以指令方向判断外存访问。MMU 重定向、请求对齐、DRAM bank/row 和标量内存流量尚未纳入。 |
+| MAT，`perf/model/mat.cpp` | 按 16 位 `MAT_DATATYPE` 解码计算类别，按实际输出 tile 和 K 分块计费，卷积再乘输出高度和滤波器位置数。相位代价按参考区域换算，累加和 cohort 开销计入主阶段。`MAT_EXEC` 按有效计算拍累计。无效 DataType 只提交一个周期的完成目标，由功能侧报错。 | MAT 影子 TCSR 按 Tensor Context 映射到物理组。URAM 流量以操作数各自的存储位宽和输出量估算，逐 bank 仲裁和重读暂未建模。 |
+| VEC，`perf/model/vec.cpp` | 指令字先缓存，有效 `vfork` 才提交。按物理 VEC bank 的 TCSR 维度和循环段展开动态发射数，整个 fork 生成一个主阶段块，周期为 `ceil(动态发射数 × vec_cpi_x1000 / 1000)`，`VEC_ISSUE(0)` 随块进度累计。 | 静态循环按配置展开。动态 fork 按每个外层坐标执行一遍估算，实际分支方向和回跳次数取决于寄存器数据。URAM 流量按指令类别估算。 |
+| Macro，`perf/model/macro.cpp` | 逐元素、转换、SFU、归约各生成一个主阶段块。周期为固定发射周期加元素数除以对应吞吐后向上取整，并申请输入、输出所需 URAM 带宽。 | TCSR 按 Tensor Context 映射到物理组。Macro 预算按指令顺序执行，固定发射开销计入主阶段。当前未接入 Macro PCU 事件。 |
 
-普通 TCSR 和 scoreboard 指令可以生成 `basic` 预算块。这些块不注册功能 worker 的完成目标。MAT `setptr` 保留自己的短预算，功能侧直接更新 scale 指针。
+普通 TCSR 和 scoreboard 指令随 QEMU 指令时钟计费。TCSR 写更新影子状态，scoreboard 由原功能队列处理。MAT `setptr` 提交一个周期的 MAT 预算，功能侧直接更新 scale 指针。
 
 ### 功能门控位置
 
@@ -67,6 +70,10 @@ URAM、外存读、外存写各有一个集群共享带宽池。每个池汇总�
 - MAT 在 `emu/mat.cpp` 的计算路径，`setptr` 分支之后。
 - VEC 在 `emu/vec.cpp` 的 `handle_vfork()`，通过长度检查后、交给 executor 前。同步结果仍由 block retirement 发布。
 - Macro 在 `rvt64/rvt64.cpp` 的宏指令执行路径，处理完 TCSR 与同步包之后。
+
+### Resource token 周期探针
+
+在性能构建中设置 `RVT_PERF_TOKEN_TRACE=/path/to/tokens.csv`，模拟器正常退出时会写出 CSV。按 `(hart,id)` 关联 `budget_done`（触发该 token 的 Produce 所对应的最后一条预算完成）、`token_enqueued`（进入 scoreboard）和 `sb_read`（`SB_GET` 成功读取）。`produce_issue` 是该 Produce 的 QEMU 提交周期。`sb_read_request` 保留原始请求周期，`sb_read` 取请求与入队周期的较大值。由 Wait 注册或 scoreboard 出队触发、未关联 Produce 的记录会留空 `budget_done`，未读出的 token 会留空 `sb_read`。
 
 ## PCU 快照
 

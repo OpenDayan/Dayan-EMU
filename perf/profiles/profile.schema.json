@@ -5,12 +5,13 @@
   "additionalProperties": false,
   "required": ["schema_version"],
   "properties": {
-    "schema_version": {"type": "integer", "const": 1},
+    "schema_version": {"type": "integer", "const": 2},
     "scheduler": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "cpi_x1000": {"$ref": "#/$defs/positive_u32"},
+        "clock_lead_cycles": {"$ref": "#/$defs/u32", "default": 30, "description": "Maximum QEMU lead over a modeled completion awaiting functional retirement. Zero disables pacing."},
         "dram_read_bw_x100": {"$ref": "#/$defs/positive_u32"},
         "dram_read_latency": {"$ref": "#/$defs/u32"},
         "dram_read_tail_latency": {"$ref": "#/$defs/u32"},
@@ -24,7 +25,7 @@
         "mat_startup_latency": {"$ref": "#/$defs/u32"},
         "mat_tail_latency": {"$ref": "#/$defs/u32"},
         "uram_bw_n": {"$ref": "#/$defs/positive_u32"},
-        "vec_cpi_x1000": {"$ref": "#/$defs/u32"},
+        "vec_cpi_x1000": {"$ref": "#/$defs/positive_u32"},
         "vec_startup_latency": {"$ref": "#/$defs/u32"},
         "vec_tail_latency": {"$ref": "#/$defs/u32"}
       }
@@ -45,65 +46,25 @@
         "cohort_tiles_m": {"$ref": "#/$defs/dimension", "description": "Native tiles per cohort along M"},
         "cohort_tiles_n": {"$ref": "#/$defs/dimension", "description": "Native tiles per cohort along N"},
         "phase_reference_m": {"$ref": "#/$defs/dimension", "description": "Reference region rows, a multiple of tile_m"},
-        "phase_reference_n": {"$ref": "#/$defs/dimension", "description": "Reference region columns, a multiple of tile_n"}
+        "phase_reference_n": {"$ref": "#/$defs/dimension", "description": "Reference region columns, a multiple of tile_n"},
+        "phase_cycles_x100": {"$ref": "#/$defs/u32", "description": "Cycles × 100 per reference-region K step"},
+        "cohort_cycles": {"$ref": "#/$defs/u32", "description": "Extra cycles per cohort per K step"}
       }
     },
-    "legacy": {
+    "macro": {
       "type": "object",
-      "propertyNames": {"enum": [
-        "RVT_PERF_BAR_KEEPS_MACRO_CHAIN", "RVT_PERF_IDLE_SPIN_FILTER",
-        "RVT_PERF_KERNEL_LAUNCH_CYCLES", "RVT_PERF_KERNEL_LAUNCH_V2",
-        "RVT_PERF_LSU_ALT_FACTOR", "RVT_PERF_LSU_ALT_PENALTY_X100",
-        "RVT_PERF_LSU_BASE_LATENCY", "RVT_PERF_LSU_BASE_ONCE",
-        "RVT_PERF_LSU_BLOCK_BW_X100", "RVT_PERF_LSU_CHAIN_BW",
-        "RVT_PERF_LSU_CHAIN_CHUNKS", "RVT_PERF_LSU_CHAIN_FACTOR",
-        "RVT_PERF_LSU_CONT_D2U_BW_X100", "RVT_PERF_LSU_CONT_DRAM",
-        "RVT_PERF_LSU_CONT_MIN_CHUNKS", "RVT_PERF_LSU_CONT_PER_CHUNK",
-        "RVT_PERF_LSU_CONT_U2D_BW_X100", "RVT_PERF_LSU_D2D_BASE",
-        "RVT_PERF_LSU_D2D_PER_CHUNK", "RVT_PERF_LSU_D2U_BW_X100",
-        "RVT_PERF_LSU_D2U_STARTUP", "RVT_PERF_LSU_DESC_COST",
-        "RVT_PERF_LSU_DMA_MODEL", "RVT_PERF_LSU_DRAM_PER_CHUNK",
-        "RVT_PERF_LSU_LAUNCH_OVERHEAD", "RVT_PERF_LSU_TRANSPOSE_PER_CHUNK",
-        "RVT_PERF_LSU_U2D_BW_X100", "RVT_PERF_LSU_U2D_STARTUP",
-        "RVT_PERF_MACRO_BIG_ELEMS", "RVT_PERF_MACRO_BIG_FIXED",
-        "RVT_PERF_MACRO_BIG_LANES", "RVT_PERF_MACRO_BIG_TRACE",
-        "RVT_PERF_MACRO_BROADCAST_LATENCY", "RVT_PERF_MACRO_CHAIN_MARGIN",
-        "RVT_PERF_MACRO_CONVERT_BASE_LATENCY", "RVT_PERF_MACRO_CONVERT_PER_ELEM",
-        "RVT_PERF_MACRO_DEP_BASE", "RVT_PERF_MACRO_DEP_PER_ELEM",
-        "RVT_PERF_MACRO_ELEMS_PER_CYCLE", "RVT_PERF_MACRO_ELEMWISE_BASE_LATENCY",
-        "RVT_PERF_MACRO_ELEMWISE_PER_ELEM", "RVT_PERF_MACRO_MAXMIN_LATENCY",
-        "RVT_PERF_MACRO_REDUCE_BASE_LATENCY", "RVT_PERF_MACRO_REDUCE_ELEMS_PER_CYCLE",
-        "RVT_PERF_MACRO_REDUCE_INDEX_LATENCY", "RVT_PERF_MACRO_SFU_BASE_LATENCY",
-        "RVT_PERF_MACRO_SFU_ELEMS_PER_CYCLE", "RVT_PERF_MACRO_SFU_EXP2_LATENCY",
-        "RVT_PERF_MACRO_SFU_PER_ELEM", "RVT_PERF_MACRO_SFU_RECIP_LATENCY",
-        "RVT_PERF_MACRO_SMALL_ISSUE", "RVT_PERF_MACRO_SMALL_PER_ELEM_X10",
-        "RVT_PERF_MACRO_TRUE_BASE", "RVT_PERF_MACRO_TRUE_COST",
-        "RVT_PERF_MACRO_TRUE_PER_ELEM", "RVT_PERF_MAT_BASE_LATENCY",
-        "RVT_PERF_MAT_MACS_PER_CYCLE", "RVT_PERF_MAT_MODEL",
-        "RVT_PERF_MAT_TILE_M", "RVT_PERF_MAT_TILE_N",
-        "RVT_PERF_MAT_V2_BASE", "RVT_PERF_MAT_V2_COHORT_OVERHEAD",
-        "RVT_PERF_MAT_V2_PHASE_X100", "RVT_PERF_SCOREBOARD_LATENCY",
-        "RVT_PERF_SYNC_BREAK_CHAIN", "RVT_PERF_TCSR_READ_LATENCY",
-        "RVT_PERF_TCSR_WRITE_LATENCY", "RVT_PERF_VEC_BASE_LATENCY",
-        "RVT_PERF_VEC_EXP2_LATENCY", "RVT_PERF_VEC_FIXED_BASE",
-        "RVT_PERF_VEC_INT_LATENCY", "RVT_PERF_VEC_LANE_ITER_LATENCY",
-        "RVT_PERF_VEC_MODEL", "RVT_PERF_VEC_MOVE_LATENCY",
-        "RVT_PERF_VEC_SFU_LATENCY", "RVT_PERF_VEC_V2_FIXED_BASE"
-      ]},
+      "additionalProperties": false,
       "properties": {
-        "RVT_PERF_BAR_KEEPS_MACRO_CHAIN": {"$ref": "#/$defs/legacy_switch"},
-        "RVT_PERF_IDLE_SPIN_FILTER": {"$ref": "#/$defs/legacy_switch"},
-        "RVT_PERF_KERNEL_LAUNCH_V2": {"$ref": "#/$defs/legacy_switch"},
-        "RVT_PERF_MACRO_TRUE_COST": {"$ref": "#/$defs/legacy_switch"}
-      },
-      "additionalProperties": {"$ref": "#/$defs/u64"}
+        "issue_cycles": {"$ref": "#/$defs/u32"},
+        "elements_per_cycle": {"$ref": "#/$defs/positive_u32"},
+        "sfu_elements_per_cycle": {"$ref": "#/$defs/positive_u32"},
+        "reduce_elements_per_cycle": {"$ref": "#/$defs/positive_u32"}
+      }
     }
   },
   "$defs": {
     "dimension": {"type": "integer", "minimum": 1, "maximum": 65535},
     "positive_u32": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-    "u32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-    "u64": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
-    "legacy_switch": {"anyOf": [{"$ref": "#/$defs/u64"}, {"type": "boolean"}]}
+    "u32": {"type": "integer", "minimum": 0, "maximum": 4294967295}
   }
 }

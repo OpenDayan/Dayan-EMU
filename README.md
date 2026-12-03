@@ -14,11 +14,11 @@ make PERF_SIM=1 sim  # 性能版，build/release-perf/package/
 
 ## 配置文件
 
-性能版通过 `RVT_PERF_PROFILE` 加载一个 JSON 文件。不设置时使用内置默认值。根对象需声明 `"schema_version": 1`，`scheduler`、`mat` 和 `legacy` 可省略。加载器会拒绝重复字段、未知字段和越界值。下面的最小示例将向量 CPI 设为 1。
+性能版通过 `RVT_PERF_PROFILE` 加载一个 JSON 文件。不设置时使用内置默认值。根对象需声明 `"schema_version": 2`，`scheduler`、`mat` 和 `macro` 可省略。所有性能参数在 JSON 中设置。加载器会拒绝旧版本、重复字段、未知字段和越界值。
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "scheduler": {
     "vec_cpi_x1000": 1000
   }
@@ -29,11 +29,12 @@ make PERF_SIM=1 sim  # 性能版，build/release-perf/package/
 
 ### `scheduler`
 
-字段接受无符号 32 位整数。时钟和共享带宽字段须为正数，延迟字段允许为 0。
+字段接受无符号 32 位整数。CPI 和共享带宽须为正数，延迟字段允许为 0。
 
 | 字段 | 单位或用途 | 内置值 |
 | --- | --- | --- |
 | `cpi_x1000` | QEMU 指令 CPI × 1000 | 1000 |
+| `clock_lead_cycles` | QEMU 可领先待功能完成的最早预算的周期上限。0 关闭限制 | 30 |
 | `uram_bw_n` | 集群 URAM 带宽，单位为 32 B/cycle | 16 |
 | `dram_read_bw_x100`、`dram_write_bw_x100` | 集群外存读写带宽，单位为 0.01 B/cycle | 4250、6400 |
 | `dram_linear_read_bw_x100` | 单条连续外存读的带宽上限，单位同上。0 表示沿用共享上限 | 0 |
@@ -41,15 +42,13 @@ make PERF_SIM=1 sim  # 性能版，build/release-perf/package/
 | `dram_strided_read_latency` | 非转置、非 gather/scatter 跨步外存读的启动周期 | 省略时取 `dram_read_latency` |
 | `dram_read_tail_latency`、`dram_write_tail_latency` | 外存读写尾延迟周期 | 0、0 |
 | `lsu_uram_startup_latency`、`lsu_uram_tail_latency` | U2U DMA 启动和尾延迟周期 | 0、0 |
-| `mat_startup_latency`、`mat_tail_latency` | MAT 计算指令启动和尾延迟周期 | 启动沿用旧模型的固定项，尾延迟为 0 |
+| `mat_startup_latency`、`mat_tail_latency` | MAT 计算指令启动和尾延迟周期 | 0、0 |
 | `vec_startup_latency`、`vec_tail_latency` | 整个 `vfork` 的启动和尾延迟周期 | 0、0 |
-| `vec_cpi_x1000` | 动态 VEC 指令 CPI × 1000。1000 表示 1 CPI，0 使用原估价 | 0，1c-2t 示例为 1000 |
-
-`RVT_PERF_CPI_X1000` 和 `RVT_PERF_URAM_BW_N` 分别覆盖 JSON 中的同名时钟和 URAM 带宽设置。表中的内置值用于相应字段缺省时，完整 1c-2t 示例包含独立的 DMA 标定值。
+| `vec_cpi_x1000` | VEC 指令 CPI × 1000 | 1000 |
 
 ### `mat`
 
-提供 `mat` 时，下表字段全部必填。尺寸为 1–65535 的整数，参考区域须按原生输出 tile 整除。版本号写在根对象。
+提供 `mat` 时，尺寸字段必填，接受 1–65535。参考区域须按原生输出 tile 整除。
 
 | 字段 | 含义 | 1c-2t 示例 |
 | --- | --- | --- |
@@ -57,12 +56,20 @@ make PERF_SIM=1 sim  # 性能版，build/release-perf/package/
 | `tile_k_16bit`、`tile_k_8bit`、`tile_k_4bit` | 对应计算类别每个归约 tile 的逻辑 K 元素数 | 16、32、128 |
 | `cohort_tiles_m`、`cohort_tiles_n` | 每个 cohort 沿 M、N 的原生 tile 数 | 2、2 |
 | `phase_reference_m`、`phase_reference_n` | 相位代价的参考区域行、列数 | 32、16 |
+| `phase_cycles_x100`（可选） | 参考区域每个 K 步的周期 × 100。实际取值至少为区域内输出 tile 数 × 100 | 1600 |
+| `cohort_cycles`（可选） | 每个 cohort 每个 K 步的额外周期 | 0 |
 
-省略 `mat` 时使用内置 16×8 几何，`RVT_PERF_MAT_TILE_M`、`RVT_PERF_MAT_TILE_N` 可覆盖其 M、N 尺寸。提供 `mat` 时以该对象为准。
+省略 `mat` 时使用内置 16×8 tile。两个可选字段默认分别为 400 和 0。
 
-### `legacy`
+### `macro`
 
-使用原有的 `RVT_PERF_*` 键。值为 JSON 整数，schema 标注的开关也接受布尔值。同名环境变量优先于 JSON。随包示例中的 `RVT_PERF_MAT_V2_PHASE_X100` 是参考区域的相位代价 × 100，`RVT_PERF_LSU_ALT_FACTOR` 和 `RVT_PERF_LSU_CHAIN_FACTOR` 是旧 U2U 估价的百分比系数，`RVT_PERF_TCSR_READ_LATENCY` 和 `RVT_PERF_TCSR_WRITE_LATENCY` 是普通 TCSR 预算周期。
+各字段可省略，吞吐须为正数。
+
+| 字段 | 单位或用途 | 内置值 |
+| --- | --- | --- |
+| `issue_cycles` | 每条指令的固定发射和握手周期 | 85 |
+| `elements_per_cycle` | 逐元素和转换吞吐，单位为元素/周期 | 4 |
+| `sfu_elements_per_cycle`、`reduce_elements_per_cycle` | SFU 和归约吞吐，单位为元素/周期 | 1、1 |
 
 ## 使用
 

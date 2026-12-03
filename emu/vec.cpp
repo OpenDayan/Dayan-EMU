@@ -1430,6 +1430,9 @@ void vec_t::poll_responses(bool wait_one)
         }
         inflight_blocks.pop_front();
         block_retirement.retire(resp->block_id);
+#if DAYAN_PERF_SIM
+        perf::acknowledge_work(perf::unit_t::vec);
+#endif
         debugf("VEC: block %lu retired, free=%lu\n", resp->block_id, inst_queue_free_count());
     } while(true);
     drain_scoreboard_fences();
@@ -1536,8 +1539,8 @@ void vec_t::handle_vfork(uint64_t payload,
     }
 
 #if DAYAN_PERF_SIM
-    // Publish fences for earlier forks before parking the issue thread on this one.
-    if (!scoreboard_fences.empty()) wait_for_retirement(block_retirement.snapshot());
+    // Drain acknowledgments and fences before parking the issue thread.
+    wait_for_retirement(block_retirement.snapshot());
     if (!perf::await_work(perf::unit_t::vec)) return;
 #endif
     vec_vfork_req_t req;
@@ -1566,7 +1569,12 @@ void vec_t::execute(void)
     while(1) {
         poll_responses(false);
         std::optional<queued_tensor_inst_t> pending_inst;
-        if(scoreboard_fences.empty()) {
+        bool await_instruction = scoreboard_fences.empty();
+#if DAYAN_PERF_SIM
+        // A retirement can release QEMU even when no fence has been issued.
+        await_instruction = await_instruction && inflight_blocks.empty();
+#endif
+        if(await_instruction) {
             pending_inst = issue_queue.dequeue();
         } else {
             pending_inst = issue_queue.try_dequeue_for(std::chrono::milliseconds(1));

@@ -305,6 +305,7 @@ namespace DAYAN {
             }
 #if DAYAN_PERF_SIM
             if (!perf::await_work(perf::unit_t::macro)) return;
+            const perf::work_completion_t completion(perf::unit_t::macro);
 #endif
             {
                 rvt64_tcsr_t empty_tcsr{};

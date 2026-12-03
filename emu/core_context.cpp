@@ -57,7 +57,7 @@ core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
         sb.enqueue(DAYAN::scoreboard_entry_t{entry, 0});
     });
     resource_scheduler = std::make_unique<DAYAN::resource_scheduler_t>(
-        resource_cluster, *scoreboard, interrupts.get());
+        resource_cluster, *scoreboard, interrupts.get(), id);
     top->register_resource_produce_callback(
         resource_scheduler.get(),
         &DAYAN::resource_scheduler_t::complete_produce);
@@ -84,7 +84,7 @@ core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
 
     // Register Scoreboard Issue callback
     top->register_issue_callback(
-        [top_ptr = top.get(), &sb = *scoreboard,
+        [top_ptr = top.get(), &sb = *scoreboard, id,
          scheduler = resource_scheduler.get()](const dayan_pack_t* inst) {
         const uint32_t unit = (inst->inst >> 23) & 0x0f;
         const uint32_t address = (inst->inst >> 13) & 0x3ff;
@@ -97,6 +97,9 @@ core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
             cmt_pack.rd = (inst->inst >> 7) & 0x1f;
             auto p = sb.try_dequeue();
             if(p != std::nullopt) {
+#if DAYAN_PERF_SIM
+                DAYAN::perf::trace_token_read(id, p->trace_id, inst->timestamp);
+#endif
                 debugf("Scoreboard: empty:0 data:%lx!\n", p->token);
             }
             cmt_pack.data = p ? p->token : 0;
@@ -190,8 +193,15 @@ ulong core_context_t::issue_global(const dayan_pack_t* inst) {
                 response.timestamp = inst->timestamp;
                 top->commit(&response);
             } else {
+                uint64_t cause = 0;
+#if DAYAN_PERF_SIM
+                if(address >= DAYAN::RESOURCE_PRODUCE_BASE + DAYAN_UNIT_LSU &&
+                   address <= DAYAN::RESOURCE_PRODUCE_BASE + DAYAN_UNIT_MACRO)
+                    cause = DAYAN::perf::trace_resource_produce(
+                        core_id, static_cast<uint8_t>(address - DAYAN::RESOURCE_PRODUCE_BASE));
+#endif
                 accepted = resource_scheduler->write(address, inst->rd,
-                                                     tensor_context->snapshot());
+                                                     tensor_context->snapshot(), cause);
             }
             const bool deferred_produce = accepted && !read &&
                 address >= DAYAN::RESOURCE_PRODUCE_BASE &&

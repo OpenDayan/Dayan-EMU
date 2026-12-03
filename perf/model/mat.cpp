@@ -1,4 +1,4 @@
-#include "legacy.hpp"
+#include "model.hpp"
 #include "dayan_decoder.hpp"
 #include <algorithm>
 #include <stdexcept>
@@ -88,58 +88,47 @@ mat_shape_t shape(const std::array<uint64_t, 32>& t, uint64_t inst) {
 
 } // namespace
 
-uint64_t perf_model_t::mat_active_phases(uint64_t inst) const {
-    const auto& t = mat_tcsr[DAYAN_MAT_GROUP(inst)];
-    const uint64_t klass = mat_dtype_class(t[18]);
-    if (!klass) return 0;
-    const auto dims = shape(t, inst);
-    return ceil_div(dims.m, mat_geometry.tile_m) * ceil_div(dims.n, mat_geometry.tile_n) *
-        ceil_div(dims.k, mat_geometry.reduction_tile(klass)) * dims.output_rows * dims.filter_positions;
-}
-
-perf::command_t perf_model_t::quote_mat(uint64_t inst, uint64_t extra_cycles) const {
+perf::command_t perf_model_t::quote_mat(uint64_t inst) const {
     using wide_t = unsigned __int128;
-    const auto& t = mat_tcsr[DAYAN_MAT_GROUP(inst)];
-    const auto dims = shape(t, inst);
-    const uint64_t active = mat_active_phases(inst);
-    const bool use_phases = mat_model_v2 && active;
-    const uint64_t legacy_startup = use_phases ? mat_v2_base : mat_base_latency;
-    const auto startup = pipeline.mat_startup_latency.value_or(
-        static_cast<uint32_t>(std::min<uint64_t>(legacy_startup, UINT32_MAX)));
-    wide_t cycles = wide_t{extra_cycles} + (DAYAN_MAT_ACC(inst) ? 1 : 0);
-
-    if (use_phases) {
-        // The phase price applies to a full reference region. Count only
-        // the active output slots when pricing the instruction.
-        const uint64_t full = mat_geometry.reference_tiles();
-        const uint64_t cohorts = ceil_div(dims.m, uint64_t{mat_geometry.tile_m} * mat_geometry.cohort_tiles_m) *
-            ceil_div(dims.n, uint64_t{mat_geometry.tile_n} * mat_geometry.cohort_tiles_n) *
-            ceil_div(dims.k, mat_geometry.reduction_tile(mat_dtype_class(t[18]))) *
-            dims.output_rows * dims.filter_positions;
-        cycles += (wide_t{active} * mat_v2_phase_x100 + full * 100 - 1) / (full * 100);
-        cycles += wide_t{cohorts} * mat_v2_cohort_overhead;
-    } else {
-        const auto macs = wide_t{dims.m} * dims.n * dims.k * dims.output_rows * dims.filter_positions;
-        cycles += (macs + mat_macs_per_cycle - 1) / mat_macs_per_cycle;
+    const auto bank = context.physical_group(tensor_unit_t::mat, DAYAN_MAT_GROUP(inst), mat_tcsr.size());
+    const uint64_t dtype = bank ? mat_tcsr[*bank][18] : 0;
+    const uint64_t klass = mat_dtype_class(dtype);
+    if (!klass) {
+        // Give the worker a completion target so it can report the DataType error.
+        return {perf::unit_t::mat, {make_block(1, 0)}};
     }
 
-    auto block = make_block(std::min<wide_t>(cycles, UINT64_MAX), estimate_mat_uram_bytes(inst));
-    block.deltas.push_back({NPU_PCU_MAT_EXEC, active});
-    return {perf::unit_t::mat, {std::move(block)}, startup, pipeline.mat_tail_latency};
-}
+    const auto dims = shape(mat_tcsr[*bank], inst);
+    const auto reduction = ceil_div(dims.k, mat_geometry.reduction_tile(klass));
+    const auto slices = wide_t{reduction} * dims.output_rows * dims.filter_positions;
+    const auto active = static_cast<uint64_t>(std::min<wide_t>(
+        slices * ceil_div(dims.m, mat_geometry.tile_m) * ceil_div(dims.n, mat_geometry.tile_n), UINT64_MAX));
+    const auto cohorts = slices *
+        ceil_div(dims.m, uint64_t{mat_geometry.tile_m} * mat_geometry.cohort_tiles_m) *
+        ceil_div(dims.n, uint64_t{mat_geometry.tile_n} * mat_geometry.cohort_tiles_n);
+    const auto full = mat_geometry.reference_tiles();
+    const auto reference_scale = full * 100;
+    const auto phase_price = std::max<uint64_t>(mat_geometry.phase_cycles_x100, reference_scale);
+    const auto phase_cost = (wide_t{active} * phase_price + reference_scale - 1) / reference_scale;
+    const auto cohort_cost = std::min<wide_t>(cohorts, UINT64_MAX) * mat_geometry.cohort_cycles;
+    const auto cycles = std::min<wide_t>(phase_cost, UINT64_MAX) +
+        std::min<wide_t>(cohort_cost, UINT64_MAX) + (DAYAN_MAT_ACC(inst) ? 1 : 0);
 
-uint64_t perf_model_t::estimate_mat_uram_bytes(uint64_t inst) const {
-    const auto& t = mat_tcsr[DAYAN_MAT_GROUP(inst)];
-    const auto dims = shape(t, inst);
-    const uint64_t bits = mat_dtype_class(t[18]);
+    const auto storage_bits = [dtype, klass](unsigned shift) {
+        const auto base = (dtype >> shift) & DAYAN_MAT_TYPE_BASE_MASK;
+        return (dtype & 0x8000u) && base == DAYAN_MAT_TYPE_TF32 ? uint64_t{32} : klass;
+    };
     // Estimate unique operands instead of counting each internal MAC input
     // as a URAM fetch. Refetches and swizzle conflicts are unmodeled.
-    const unsigned __int128 operand_bits =
-        (dims.m + dims.n) * dims.k * bits *
-        static_cast<unsigned __int128>(dims.output_rows) * dims.filter_positions;
-    const unsigned __int128 output_bytes = dims.m * dims.n * dims.output_rows *
-        sizeof(float) * (DAYAN_MAT_ACC(inst) ? 2 : 1);
-    return std::min<unsigned __int128>((operand_bits + 7) / 8 + output_bytes, UINT64_MAX);
+    const auto operand_bits = wide_t{dims.m * storage_bits(0) + dims.n * storage_bits(6)} *
+        dims.k * dims.output_rows * dims.filter_positions;
+    const auto output_bytes = wide_t{dims.m} * dims.n * dims.output_rows * sizeof(float) *
+        (DAYAN_MAT_ACC(inst) ? 2 : 1);
+    auto block = make_block(std::min<wide_t>(cycles, UINT64_MAX),
+                            std::min<wide_t>((operand_bits + 7) / 8 + output_bytes, UINT64_MAX));
+    block.deltas.push_back({NPU_PCU_MAT_EXEC, active});
+    return {perf::unit_t::mat, {std::move(block)}, pipeline.mat_startup_latency,
+            pipeline.mat_tail_latency};
 }
 
 } // namespace DAYAN

@@ -924,6 +924,7 @@ void mat_t::execute(void) {
 #if DAYAN_PERF_SIM
         if (!perf::await_work(perf::unit_t::mat))
             return;
+        const perf::work_completion_t completion(perf::unit_t::mat);
 #endif
         const uint64_t a = inst.rs1 & kUramAddressMask;
         const uint64_t b = inst.rs2 & kUramAddressMask;

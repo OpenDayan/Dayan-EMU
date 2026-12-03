@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "scheduler": {
     "cpi_x1000": 1000,
+    "clock_lead_cycles": 30,
     "uram_bw_n": 16,
     "dram_read_bw_x100": 4250,
     "dram_write_bw_x100": 2790,
@@ -27,13 +28,13 @@
     "cohort_tiles_m": 2,
     "cohort_tiles_n": 2,
     "phase_reference_m": 32,
-    "phase_reference_n": 16
+    "phase_reference_n": 16,
+    "phase_cycles_x100": 1600
   },
-  "legacy": {
-    "RVT_PERF_MAT_V2_PHASE_X100": 1600,
-    "RVT_PERF_LSU_ALT_FACTOR": 100,
-    "RVT_PERF_LSU_CHAIN_FACTOR": 100,
-    "RVT_PERF_TCSR_WRITE_LATENCY": 6,
-    "RVT_PERF_TCSR_READ_LATENCY": 15
+  "macro": {
+    "issue_cycles": 85,
+    "elements_per_cycle": 4,
+    "sfu_elements_per_cycle": 1,
+    "reduce_elements_per_cycle": 1
   }
 }

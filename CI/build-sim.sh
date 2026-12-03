@@ -224,8 +224,8 @@ if [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
         clang --target=riscv64-unknown-elf -march=rv64imaf_zicsr -mabi=lp64 \
             -nostdlib -fuse-ld=lld -Wl,-Ttext=0x80000000 \
             "$root/tests/perf_pcu_smoke.S" -o "$stage/perf-pcu.elf"
-        RVT_PERF_PROFILE="$package/perf-profiles/small-1c2t.json" RVT_PERF_CPI_X1000=1500 \
-            "$package/dayan-sim" --run --elf "$stage/perf-pcu.elf"
+        printf '%s\n' '{"schema_version":2,"scheduler":{"cpi_x1000":1500}}' > "$stage/perf-pcu.json"
+        RVT_PERF_PROFILE="$stage/perf-pcu.json" "$package/dayan-sim" --run --elf "$stage/perf-pcu.elf"
     fi
 fi
 archive="dayan-sim-$version$build_variant-linux-$(uname -m).tar.gz"

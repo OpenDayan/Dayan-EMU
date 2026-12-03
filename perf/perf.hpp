@@ -72,12 +72,17 @@ private:
 class scheduler_t {
 public:
     scheduler_t(unsigned cores, uint32_t uram_bw_n);
-    scheduler_t(unsigned cores, const memory_config_t& memory);
+    scheduler_t(unsigned cores, const memory_config_t& memory, uint32_t clock_lead = 0,
+                bool trace_completions = false);
     uint64_t submit(unsigned hart, uint64_t cycle, command_t command);
     void advance(uint64_t cycle);
     void finish(unsigned hart, unit_t unit, uint64_t target);
     uint64_t now() const { return now_; }
     uint64_t completed(unsigned hart, unit_t unit) const;
+    void track_completion(unsigned hart, unit_t unit, uint64_t target);
+    void acknowledge(unsigned hart, unit_t unit);
+    uint64_t clock_limit() const;
+    std::optional<uint64_t> completion_cycle(unsigned hart, unit_t unit, uint64_t target) const;
     pcu_t& pcu() { return pcu_; }
 
 private:
@@ -101,14 +106,20 @@ private:
         uint64_t numerator = scale;
         uint64_t completed = 0;
         uint64_t executed = 0;
+        std::deque<uint64_t> functional_targets;
+        std::deque<uint64_t> unacknowledged_cycles;
+        std::vector<std::pair<uint64_t, uint64_t>> completion_cycles;
     };
 
     void advance_until(uint64_t cycle, const lane_t* target, uint64_t completed);
     void start(unsigned hart, const block_t& block);
     void advance_lane(unsigned hart, lane_t& lane, uint64_t span);
+    void mark_ready(lane_t& lane, uint64_t cycle);
     std::vector<std::array<lane_t, units>> lanes_;
     pcu_t pcu_;
     std::array<uint32_t, 3> capacities_;
+    uint32_t clock_lead_;
+    bool trace_completions_;
     uint64_t now_ = 0;
 };
 
@@ -116,7 +127,22 @@ bool start(unsigned cores);
 void stop();
 void bind_worker(unsigned hart);
 bool await_work(unit_t unit);
+void acknowledge_work(unit_t unit);
 void cancel_waits();
+uint64_t trace_resource_produce(unsigned hart, uint8_t unit);
+void trace_token_enqueue(unsigned hart, uint64_t id, uint64_t token, uint64_t cause);
+void trace_token_read(unsigned hart, uint64_t id, uint64_t request_cycle);
+
+class work_completion_t {
+public:
+    explicit work_completion_t(unit_t unit) : unit_(unit) {}
+    ~work_completion_t() { acknowledge_work(unit_); }
+    work_completion_t(const work_completion_t&) = delete;
+    work_completion_t& operator=(const work_completion_t&) = delete;
+
+private:
+    unit_t unit_;
+};
 
 } // namespace DAYAN::perf
 

@@ -1,5 +1,5 @@
 #include "perf.hpp"
-#include "model/legacy.hpp"
+#include "model/model.hpp"
 #include "dayan_decoder.hpp"
 
 #include <cstdlib>
@@ -37,6 +37,33 @@ static auto work(unit_t unit) {
 }
 
 int main() {
+    scheduler_t paced(2, memory_config_t{}, 30);
+    const auto first_ready = paced.submit(0, 0, {unit_t::lsu, {{5, 0, {}}}, 0, 5});
+    const auto second_ready = paced.submit(1, 0, {unit_t::mat, {{80, 0, {}}}});
+    paced.track_completion(0, unit_t::lsu, first_ready);
+    paced.track_completion(1, unit_t::mat, second_ready);
+    paced.finish(1, unit_t::mat, second_ready);
+    require(paced.now() == 40 && paced.completed(1, unit_t::mat) == 0,
+            "cross-hart barrier respects completion cycle plus 30");
+    paced.acknowledge(0, unit_t::lsu);
+    paced.advance(120);
+    require(paced.now() == 110 && paced.completed(1, unit_t::mat) == second_ready,
+            "next completion sets the planning clock");
+    paced.acknowledge(1, unit_t::mat);
+    paced.advance(120);
+    require(paced.now() == 120, "all functional retirements release the clock");
+
+    char profile[] = "/tmp/dayan-perf-pipeline-XXXXXX";
+    const int fd = mkstemp(profile);
+    require(fd >= 0, "create test profile");
+    close(fd);
+    setenv("RVT_PERF_PROFILE", profile, 1);
+    const auto start_with_profile = [&](std::string_view contents) {
+        std::ofstream(profile) << contents;
+        return DAYAN::perf::start(1);
+    };
+    // Runtime cases that omit functional retirement acknowledgments disable pacing.
+    constexpr std::string_view unpaced = R"({"schema_version": 2, "scheduler": {"clock_lead_cycles": 0}})";
     scheduler_t scheduler(2, 4);
     scheduler.submit(0, 0, {unit_t::lsu, {
         {8, 4, {{NPU_PCU_LSU_READ, 8}}},
@@ -103,11 +130,13 @@ int main() {
             transfer.dram_write_bw_x100 == 6400 && transfer.deltas.size() == 2,
             "D2D charges both directions and is bounded by the slower direction");
     const auto u2u = lsu_model.quote({DAYAN_LSU_DMA_PATTERN, 0, 0, 0, 0});
-    require(u2u.blocks.size() == 1 && u2u.blocks.front().uram_n > 0 &&
+    require(u2u.blocks.size() == 1 && u2u.blocks.front().cycles == 1 &&
+            u2u.blocks.front().uram_n == 9 &&
             u2u.blocks.front().dram_read_bw_x100 == 0 &&
             u2u.blocks.front().dram_write_bw_x100 == 0 &&
-            u2u.startup_cycles == 5 && u2u.tail_cycles == 7,
-            "U2U has its own pipeline delays and uses only on-chip bandwidth");
+            u2u.startup_cycles == 5 && u2u.tail_cycles == 7 &&
+            lsu_model.quote({DAYAN_LSU_DMA_PATTERN, 0, 0, 0, 0}).blocks.front().cycles == 1,
+            "U2U uses the same read/write byte budget for consecutive commands");
     const auto macro_budget = lsu_model.quote({RVT_OPCODE_64, 0, 0, 0, 0});
     require(!macro_budget.blocks.empty() && !macro_budget.startup_cycles && !macro_budget.tail_cycles,
             "macro keeps its budget without pipelined delays");
@@ -135,6 +164,12 @@ int main() {
     const auto other_vec = vec_cpi_model.quote_vec_fork(vec_words, 1, UINT64_C(1) << 32);
     require(other_vec.blocks.front().cycles == 2 && other_vec.blocks.front().deltas.front().value == 1,
             "VEC dimensions are isolated by physical TCSR bank");
+    write_vec(4, 1);
+    vec_words = {vec_load, {UINT64_C(0x3f) << 26, 0, 0, 0, 0}};
+    const auto branch_fork = vec_cpi_model.quote_vec_fork(vec_words, 2, dayan::vec_vfork_dynamic_mask);
+    require(vec_words.empty() && branch_fork.blocks.size() == 1 &&
+            branch_fork.blocks.front().cycles == 8 && branch_fork.blocks.front().deltas.front().value == 4,
+            "dynamic VEC with branches uses the same CPI budget");
 
     const auto select_lsu_bank = [&](uint8_t bank) {
         auto context = DAYAN::tensor_context_snapshot_t::defaults();
@@ -217,7 +252,7 @@ int main() {
     require(ordered.now() == 24 && ordered.completed(0, unit_t::lsu) == short_tail,
             "a late startup leaves a transfer gap while retirement remains ordered");
 
-    require(DAYAN::perf::start(1), "runtime initialization");
+    require(start_with_profile(unpaced), "runtime initialization");
     const uint64_t cycle = dayan_perf_submit(0, 4, 0x0800200b, 0, 0, 0);
     require(cycle > 0, "QEMU timestamp");
     require(dayan_perf_pcu_write(0x1ff8, 8, 1, 1024), "PCU control write");
@@ -230,11 +265,15 @@ int main() {
             "runtime snapshot remains stable");
     DAYAN::perf::stop();
 
-    setenv("RVT_PERF_MAT_TILE_M", "4", 1);
-    setenv("RVT_PERF_MAT_TILE_N", "8", 1);
-    setenv("RVT_PERF_MAT_V2_PHASE_X100", "1600", 1);
-    unsetenv("RVT_PERF_PROFILE");
-    require(DAYAN::perf::start(1), "MAT gate initialization");
+    require(start_with_profile(R"({
+      "schema_version": 2,
+      "scheduler": {"clock_lead_cycles": 0},
+      "mat": {
+        "tile_m": 4, "tile_n": 8, "tile_k_16bit": 16, "tile_k_8bit": 32, "tile_k_4bit": 128,
+        "cohort_tiles_m": 2, "cohort_tiles_n": 2, "phase_reference_m": 32, "phase_reference_n": 16,
+        "phase_cycles_x100": 1600
+      }
+    })"), "MAT gate initialization");
     const auto configure_mat = [](unsigned csr, uint64_t value, uint64_t count = 5) {
         dayan_perf_submit(0, count, DAYAN_BASE_TCSR_PATTERN |
                           (DAYAN_UNIT_MAT << 23) | (csr << 13), value, 0, 0);
@@ -264,7 +303,7 @@ int main() {
             !cancelled.get(), "shutdown releases a parked MAT worker");
     DAYAN::perf::stop();
 
-    require(DAYAN::perf::start(1), "shared gate initialization");
+    require(start_with_profile(unpaced), "shared gate initialization");
     const uint64_t d2u = DAYAN_LSU_DMA_PATTERN | (1 << 13);
     const uint64_t lsu_issue = dayan_perf_submit(0, 2, d2u, 0, 0, 0);
     auto dma = work(unit_t::lsu);
@@ -309,13 +348,10 @@ int main() {
     require(work(unit_t::macro).get(), "unmodeled macro still consumes its FIFO completion");
     DAYAN::perf::stop();
 
-    char profile[] = "/tmp/dayan-perf-pipeline-XXXXXX";
-    const int fd = mkstemp(profile);
-    require(fd >= 0, "create test profile");
-    close(fd);
     constexpr std::string_view profile_json = R"({
-      "schema_version": 1,
+      "schema_version": 2,
       "scheduler": {
+        "clock_lead_cycles": 0,
         "lsu_uram_startup_latency": 5,
         "lsu_uram_tail_latency": 7,
         "mat_startup_latency": 5,
@@ -334,38 +370,36 @@ int main() {
         "phase_reference_m": 32,
         "phase_reference_n": 16
       },
-      "legacy": {
-        "RVT_PERF_VEC_MODEL": 2,
-        "RVT_PERF_VEC_V2_FIXED_BASE": 0,
-        "RVT_PERF_VEC_MOVE_LATENCY": 3,
-        "RVT_PERF_MAT_V2_BASE": 100,
-        "RVT_PERF_IDLE_SPIN_FILTER": false
+      "macro": {
+        "issue_cycles": 3,
+        "elements_per_cycle": 2,
+        "sfu_elements_per_cycle": 1,
+        "reduce_elements_per_cycle": 1
       }
     })";
-    setenv("RVT_PERF_PROFILE", profile, 1);
-    const auto start_with_profile = [&](std::string_view contents) {
-        std::ofstream(profile) << contents;
-        return DAYAN::perf::start(1);
-    };
     require(!start_with_profile("[scheduler]\ncpi_x1000 = 1000\n"), "INI is rejected");
     require(!start_with_profile(R"({"scheduler": {}})"), "profile version is required");
-    require(!start_with_profile(R"({"schema_version": 2})"), "unknown version is rejected");
-    require(!start_with_profile(R"({"schema_version": 1, "schema_version": 1})"),
+    require(!start_with_profile(R"({"schema_version": 1})"), "old profile version is rejected");
+    require(!start_with_profile(R"({"schema_version": 2, "legacy": {}})"), "legacy object is rejected");
+    require(!start_with_profile(R"({"schema_version": 2, "macro": {"elements_per_cycle": 0}})"),
+            "macro throughput must be positive");
+    require(!start_with_profile(R"({"schema_version": 2, "scheduler": {"vec_cpi_x1000": 0}})"),
+            "VEC CPI must be positive");
+    require(!start_with_profile(R"({"schema_version": 2, "schema_version": 2})"),
             "duplicate profile key is rejected");
-    require(!start_with_profile(R"({"schema_version": 1, "scheduler": {"unknown": 5}})"),
+    require(!start_with_profile(R"({"schema_version": 2, "scheduler": {"unknown": 5}})"),
             "unknown scheduler field is rejected");
-    require(!start_with_profile(R"({"schema_version": 1, "scheduler": {"uram_bw_n": 0}})"),
+    require(!start_with_profile(R"({"schema_version": 2, "scheduler": {"uram_bw_n": 0}})"),
             "bandwidth must be positive");
-    require(!start_with_profile(R"({"schema_version": 1, "scheduler": {"mat_tail_latency": 01}})"),
+    require(!start_with_profile(R"({"schema_version": 2, "scheduler": {"mat_tail_latency": 01}})"),
             "malformed JSON integer is rejected");
-    require(!start_with_profile(R"({"schema_version": 1, "mat": {"tile_m": 4}})"),
+    require(!start_with_profile(R"({"schema_version": 2, "mat": {"tile_m": 4}})"),
             "incomplete MAT geometry is rejected");
     std::string invalid_geometry(profile_json);
     constexpr std::string_view reference = R"("phase_reference_m": 32)";
     invalid_geometry.replace(invalid_geometry.find(reference), reference.size(),
                              R"("phase_reference_m": 31)");
     require(!start_with_profile(invalid_geometry), "MAT reference dimensions must fit whole tiles");
-    setenv("RVT_PERF_MAT_TILE_M", "16", 1);
     const bool started = start_with_profile(profile_json);
     unlink(profile);
     unsetenv("RVT_PERF_PROFILE");
@@ -382,22 +416,56 @@ int main() {
     dayan_perf_pcu_write(0x1ff8, 8, 1, 16);
     require(dayan_perf_pcu_read(8 * NPU_PCU_VEC_ISSUE(0), 8, &actual) && actual == 2,
             "VEC charges startup once per fork");
-    dayan_perf_pcu_write(0x1ff8, 8, 1, 17);
+    dayan_perf_pcu_write(0x1ff8, 8, 1, 18);
     require(dayan_perf_pcu_read(8 * NPU_PCU_VEC_ISSUE(0), 8, &actual) && actual == 3,
             "second fork startup overlaps first fork tail");
-    require(dayan_perf_before_read(0, barrier(DAYAN_UNIT_VEC), 17) == 27,
+    require(dayan_perf_before_read(0, barrier(DAYAN_UNIT_VEC), 18) == 25,
             "second fork completes after its own tail");
+
+    constexpr uint64_t macro_count = 40;
+    dayan_perf_submit(0, macro_count, DAYAN_BASE_TCSR_PATTERN | (DAYAN_UNIT_MACRO << 23),
+                      7, 0, 0);
+    const auto macro_issue = dayan_perf_submit(0, macro_count, macro_add, 0, 0, 0);
+    require(dayan_perf_before_read(0, barrier(DAYAN_UNIT_MACRO), macro_count) == macro_issue + 7,
+            "macro profile sets the per-command issue cost and throughput");
 
     constexpr uint64_t mat_count = 100;
     configure_mat(0, 255, mat_count);
     configure_mat(3, 47, mat_count);
     configure_mat(7, 383, mat_count);
-    configure_mat(18, 2, mat_count);
+    configure_mat(18, DAYAN_MAT_PAIRED_DATATYPE(DAYAN_MAT_TYPE_TF32, DAYAN_MAT_TYPE_FP16),
+                  mat_count);
     const auto first_mat = dayan_perf_submit(0, mat_count, DAYAN_MAT_COMPUTE_PATTERN, 0, 0, 0);
     dayan_perf_submit(0, mat_count + 6, DAYAN_MAT_COMPUTE_PATTERN, 0, 0, 0);
     const auto mat_done = dayan_perf_before_read(0, barrier(DAYAN_UNIT_MAT), mat_count + 6);
     require(mat_done - first_mat == 5 + 2 * 18432 + 7,
-            "inline MAT geometry and scheduler delays are used together");
+            "paired TF32/FP16 uses the configured MAT geometry and scheduler delays");
+    require(dayan_perf_pcu_write(0x1ff8, 8, 1, mat_count + 6) &&
+            dayan_perf_pcu_read(8 * NPU_PCU_MAT_EXEC, 8, &actual) && actual == 2 * 18432,
+            "paired TF32/FP16 contributes to MAT_EXEC");
+    configure_mat(18, 0, mat_count + 7);
+    const auto invalid_mat = dayan_perf_submit(0, mat_count + 7, DAYAN_MAT_COMPUTE_PATTERN, 0, 0, 0);
+    require(dayan_perf_before_read(0, barrier(DAYAN_UNIT_MAT), mat_count + 7) == invalid_mat + 1 &&
+            dayan_perf_pcu_write(0x1ff8, 8, 1, mat_count + 7) &&
+            dayan_perf_pcu_read(8 * NPU_PCU_MAT_EXEC, 8, &actual) && actual == 2 * 18432,
+            "invalid MAT DataType retires without recording execution");
+    DAYAN::perf::stop();
+    require(start(1), "clock lead runtime initialization");
+    dayan_perf_submit(0, 0, d2u, 0, 0, 0);
+    auto pending_dma = work(unit_t::lsu);
+    const auto modeled = dayan_perf_before_read(0, barrier(DAYAN_UNIT_LSU), 0);
+    require(modeled > 0 && pending_dma.get(), "modeled completion releases the DMA worker");
+    require(dayan_perf_instruction_budget(0) == 30, "QEMU receives a 30-instruction slice at CPI 1");
+    auto budget = std::async(std::launch::async, [] { return dayan_perf_instruction_budget(30); });
+    require(budget.wait_for(std::chrono::milliseconds(5)) == std::future_status::timeout,
+            "QEMU waits at the end of its lead window");
+    require(dayan_perf_pcu_write(0x1ff8, 8, 1, 1000) &&
+            dayan_perf_pcu_read(0x1ff0, 8, &actual) && actual == modeled + 30,
+            "host snapshot stays at the planning limit");
+    bind_worker(0);
+    acknowledge_work(unit_t::lsu);
+    require(budget.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
+            budget.get() == 30, "functional retirement wakes QEMU");
     DAYAN::perf::stop();
     std::cout << "perf scheduler and PCU: PASS\n";
 }
