@@ -38,6 +38,8 @@ const KeyDef kKeys[] = {
   {"scalar","cflush_write_cycles","RVT_PERF_CFLUSH_WRITE_CYCLES"},
   {"vec","fork_pricing","RVT_PERF_VEC_FORK_PRICING"},
   {"global","fixed_startup","RVT_PERF_FIXED_STARTUP"},
+  /* 2026-12-03（外部审计 P0-1）：1c-2t 交付必需、原先只在注释里的键 */
+  {"mat","phase_x100","RVT_PERF_MAT_V2_PHASE_X100"},
 };
 
 /* 第二刀才接通的键：已知但本版不生效（遇非「未测」值 -> 报错，避免以为生效） */
