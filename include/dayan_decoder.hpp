@@ -364,6 +364,14 @@
     (IS_RVT_32(inst) && !IS_RVT_BASE(inst) && !IS_RVT_LSU(inst) && \
      !IS_RVT_TOP_MAT(inst))
 
+namespace dayan {
+inline constexpr uint64_t vec_vfork_dynamic_mask = UINT64_C(1) << 40;
+
+inline uint64_t vec_vfork_instruction_count(uint64_t control, uint64_t pending) {
+    return control & vec_vfork_dynamic_mask ? pending : (control >> 32) & 0xff;
+}
+} // namespace dayan
+
 // 元素运算操作编码
 #define TX_ELEM_ADD 0x00  // 0b000000
 #define TX_ELEM_SUB 0x01  // 0b000001

@@ -152,8 +152,7 @@ public:
                          const tensor_context_snapshot_t& context);
 
 protected:
-    // 私有指令队列
-    MPMCQueue<queued_tensor_inst_t, 32> inst_queue;
+    tensor_ingress_queue_t<32> inst_queue;
     // 私有 TCSR
     mat_tcsr_t tcsr[16];
     // tx.mat.setptr 为每个 TCSR group 保存的 A/B scale 基地址。

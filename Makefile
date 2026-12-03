@@ -21,6 +21,14 @@ PROJECT_NAME := dayan-emu
 SUB_DIRS := emu rvt64 main utils
 BUILD_DIR := build
 OUTPUT_DIR := bin
+PERF_SIM ?= 0
+ifneq ($(PERF_SIM),0)
+ifneq ($(PERF_SIM),1)
+$(error PERF_SIM must be 0 or 1)
+endif
+override BUILD_DIR := $(BUILD_DIR)/perf
+override OUTPUT_DIR := $(OUTPUT_DIR)/perf
+endif
 LSU_DMA_TEST := $(BUILD_DIR)/lsu_dma_test
 MAT_TEST := $(BUILD_DIR)/mat_test
 QEMU_DIR ?= deps/QEMU
@@ -33,7 +41,7 @@ MMU_CORE_SRC := $(QEMU_DIR)/hw/riscv/dayan_mmu_core.c
 MMU_CORE_HDR := $(QEMU_DIR)/include/hw/riscv/dayan_mmu_core.h
 MMU_CORE_OBJ := $(BUILD_DIR)/dayan_mmu_core.o
 
-.PHONY: all clean distclean help test device-tests deps qemu sim emu-bin embedded-libs force-qemu-build $(SUB_DIRS)
+.PHONY: all clean distclean help test device-tests deps qemu sim emu-bin embedded-libs perf-test force-qemu-build $(SUB_DIRS)
 
 # 构建类型: Release（默认） / Debug
 BUILD_TYPE ?= Release
@@ -63,7 +71,7 @@ $(error Unknown BUILD_TYPE: $(BUILD_TYPE). Use Debug or Release)
 endif
 
 CPPFLAGS ?= -I./include -I./emu -I./main -I./utils
-CPPFLAGS += -I$(abspath $(QEMU_DIR))/include
+CPPFLAGS += -I$(abspath $(QEMU_DIR))/include -DDAYAN_PERF_SIM=$(PERF_SIM)
 CPPFLAGS += -DDAYAN_DEFAULT_QEMU=\"$(abspath $(QEMU_BIN))\"
 
 # 导出变量到子 Makefile
@@ -73,11 +81,15 @@ export CC CXX AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CROSS_COMPILE BUILD_TYPE
 OBJ_FILES := $(addprefix $(BUILD_DIR)/,$(notdir $(patsubst %.cpp,%.o,$(wildcard emu/*.cpp rvt64/*.cpp main/*.cpp utils/*.cpp))))
 
 # 默认目标
+ifeq ($(PERF_SIM),1)
+all: sim
+else
 all: qemu emu-bin
+endif
 
 emu-bin: $(SUB_DIRS) $(MMU_CORE_OBJ) $(BUILD_DIR) $(OUTPUT_DIR)
 	@echo "Linking final executable..."
-	$(CXX) $(OBJ_FILES) $(MMU_CORE_OBJ) $(LDFLAGS) -o $(OUTPUT_DIR)/$(PROJECT_NAME)
+	$(CXX) $(OBJ_FILES) $(MMU_CORE_OBJ) $(PERF_OBJECTS) $(LDFLAGS) -o $(OUTPUT_DIR)/$(PROJECT_NAME)
 	@echo "Build completed: $(OUTPUT_DIR)/$(PROJECT_NAME)"
 
 DAYAN_BASE_DIR ?= deps/dayan-base
@@ -86,17 +98,40 @@ DAYAN_CFLAGS := -D_GNU_SOURCE -I$(DAYAN_DRIVER) -I$(DAYAN_DRIVER)/hal \
 	-I$(DAYAN_DRIVER)/hal/include -I$(DAYAN_DRIVER)/server \
 	-I$(abspath $(DAYAN_BASE_DIR))/host/include -iquote $(abspath $(DAYAN_BASE_DIR))/device/include
 
-embedded-libs: emu rvt64 utils
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c integration/qemu/tensor.cpp -o $(BUILD_DIR)/embedded-tensor.o
+ifeq ($(PERF_SIM),1)
+PERF_SOURCES := $(wildcard perf/*.cpp perf/model/*.cpp)
+PERF_OBJECTS := $(addprefix $(BUILD_DIR)/,$(PERF_SOURCES:.cpp=.o))
+PERF_INCLUDES := -Iperf -Iinclude -I$(abspath $(DAYAN_BASE_DIR))/host/include
+CPPFLAGS += -I$(CURDIR)/perf -I$(abspath $(DAYAN_BASE_DIR))/host/include
+emu-bin: $(PERF_OBJECTS)
+$(BUILD_DIR)/perf/%.o: perf/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(PERF_INCLUDES) -MMD -MP -c $< -o $@
+-include $(PERF_OBJECTS:.o=.d)
+perf-test: $(BUILD_DIR)/perf_scheduler_test
+	$<
+
+$(BUILD_DIR)/perf_scheduler_test: tests/perf_scheduler_test.cpp $(PERF_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(PERF_INCLUDES) $^ $(LDFLAGS) -o $@
+else
+perf-test:
+	$(MAKE) PERF_SIM=1 perf-test
+endif
+
+embedded-libs: emu rvt64 utils $(PERF_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(PERF_INCLUDES) -c integration/qemu/tensor.cpp -o $(BUILD_DIR)/embedded-tensor.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(DAYAN_CFLAGS) -c integration/qemu/server.c -o $(BUILD_DIR)/embedded-server.o
 	$(CC) $(CFLAGS) $(DAYAN_CFLAGS) -c integration/qemu/shared_backend.c -o $(BUILD_DIR)/embedded-shared.o
-	$(AR) rcs $(BUILD_DIR)/libDayanEmbedded.a $(BUILD_DIR)/embedded-tensor.o $(BUILD_DIR)/embedded-server.o \
-		$(BUILD_DIR)/embedded-shared.o $(filter-out $(BUILD_DIR)/emu_main.o,$(OBJ_FILES))
+	rm -f $(BUILD_DIR)/libDayanEmbedded.a.tmp
+	$(AR) rcs $(BUILD_DIR)/libDayanEmbedded.a.tmp $(BUILD_DIR)/embedded-tensor.o $(BUILD_DIR)/embedded-server.o \
+		$(BUILD_DIR)/embedded-shared.o $(filter-out $(BUILD_DIR)/emu_main.o,$(OBJ_FILES)) $(PERF_OBJECTS)
+	mv -f $(BUILD_DIR)/libDayanEmbedded.a.tmp $(BUILD_DIR)/libDayanEmbedded.a
 
 $(MMU_CORE_OBJ): $(MMU_CORE_SRC) $(MMU_CORE_HDR)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
+test: override CPPFLAGS := $(filter-out -DDAYAN_PERF_SIM=1,$(CPPFLAGS)) -DDAYAN_PERF_SIM=0
 test: $(BUILD_DIR) $(MMU_CORE_OBJ)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I./include tests/lsu_dma_test.cpp emu/lsu.cpp emu/mmu.cpp utils/interrupt.cpp $(MMU_CORE_OBJ) $(LDFLAGS) -o $(LSU_DMA_TEST)
 	$(LSU_DMA_TEST)
@@ -108,10 +143,10 @@ deps:
 	git submodule update --init deps/QEMU deps/dayan-base
 
 sim:
-	./CI/build-sim.sh
+	PERF_SIM=$(PERF_SIM) ./CI/build-sim.sh
 
 device-tests:
-	./CI/build-sim.sh --device-tests $(DEVICE_TESTS)
+	PERF_SIM=$(PERF_SIM) ./CI/build-sim.sh --device-tests $(DEVICE_TESTS)
 
 qemu: $(QEMU_BIN)
 
@@ -167,7 +202,8 @@ help:
 	@echo "  device-tests - Build and run Dayan-base device tests [DEVICE_TESTS='smoke_test']"
 	@echo "  deps      - Initialize git submodules"
 	@echo "  qemu      - Configure and build deps/QEMU"
-	@echo "  sim       - Build and package the complete Dayan simulator"
+	@echo "  sim       - Build and package the Dayan simulator [PERF_SIM=1 enables performance simulation]"
+	@echo "  perf-test - Run the performance Scheduler and PCU tests"
 	@echo "  clean     - Remove object files and temporary files"
 	@echo "  distclean - Remove all generated files"
 	@echo "  help      - Show this help message"

@@ -53,7 +53,8 @@ def publish_release(tag, releases, links):
         post_json(releases, {
             'tag_name': tag,
             'name': f'Dayan Simulator {tag}',
-            'description': 'Dayan functional simulator for Linux and its SHA-256 checksum.',
+            'description': ('Dayan functional and performance simulators for Linux, '
+                            'SHA-256 checksums and performance profiles.'),
             'assets': {'links': links},
         })
         return
@@ -70,18 +71,28 @@ def publish_release(tag, releases, links):
 
 def main(directory):
     tag = os.environ['CI_COMMIT_TAG']
-    archives = list(directory.glob(f'dayan-sim-{tag}-linux-*.tar.gz'))
-    if len(archives) != 1:
-        raise RuntimeError(f'Expected one Dayan simulator archive for {tag} in {directory}')
-    archive = archives[0]
-    checksum = archive.with_name(f'{archive.name}.sha256')
-    if not checksum.is_file():
-        raise RuntimeError(f'Missing checksum {checksum}')
+    files = []
+    for variant in ('', '-perf'):
+        pattern = f'dayan-sim-{tag}{variant}-linux-*.tar.gz'
+        archives = list(directory.glob(pattern))
+        if len(archives) != 1:
+            raise RuntimeError(f'Expected one archive matching {pattern} in {directory}')
+        archive = archives[0]
+        checksum = archive.with_name(f'{archive.name}.sha256')
+        if not checksum.is_file():
+            raise RuntimeError(f'Missing checksum {checksum}')
+        files.extend((archive, checksum))
+
+    profiles = sorted((directory / 'perf-profiles').glob('*.json'))
+    for name in ('small-1c2t.json', 'profile.schema.json'):
+        if not any(path.name == name and path.is_file() for path in profiles):
+            raise RuntimeError(f'Missing performance profile asset {name}')
+    files.extend(profiles)
 
     project = f'{os.environ["CI_API_V4_URL"]}/projects/{os.environ["CI_PROJECT_ID"]}'
     package = f'{project}/packages/generic/dayan-sim/{quote(tag, safe="")}'
     links = []
-    for path in (archive, checksum):
+    for path in files:
         url = f'{package}/{quote(path.name, safe="")}'
         publish_file(path, url)
         links.append({'name': path.name, 'url': url, 'direct_asset_path': f'/{path.name}',

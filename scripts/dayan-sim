@@ -96,7 +96,7 @@ def parse_args():
                         help='parent directory for private DRAM/URAM mappings [DAYAN_EMU_SHM_DIR]')
     parser.add_argument('--qemu', help='QEMU executable [DAYAN_QEMU]')
     parser.add_argument('--gdb', default=env('DAYAN_GDB'), help='RISC-V GDB executable for the gdb shell command')
-    parser.add_argument('--perf', action='store_true', help='report estimated tensor cycles on exit [RVT_PERF_ENABLE]')
+    parser.add_argument('--perf', action='store_true', help='supply TCG icount options for an unpackaged perf-enabled QEMU')
     parser.add_argument('-v', '--version', action='version', version=version())
     args = parser.parse_args()
     args.start_server = not args.fuse_only and args.elf is None
@@ -366,8 +366,6 @@ class Simulation:
         self.deadline = time.monotonic() + args.timeout_ms / 1000
         environment = dict(os.environ, DAYAN_EMU_SHM_DIR=str(memory_dir),
                            DAYAN_KERNEL_DEBUG_DIR=str(self.debug_directory))
-        if args.perf:
-            environment['RVT_PERF_ENABLE'] = '1'
         environment.pop('DAYAN_EMBEDDED_BAREMETAL', None)
         if (BIN / 'lib').is_dir():
             environment['LD_LIBRARY_PATH'] = ':'.join(filter(None, (str(BIN / 'lib'), env('LD_LIBRARY_PATH'))))
@@ -376,6 +374,11 @@ class Simulation:
                    '-nographic', '-monitor', 'none', '-serial', 'stdio',
                    '-m', str(args.memory_mib),
                    '-gdb', f'unix:{self.debug_socket},server=on,wait=off']
+        perf_qemu = args.perf or (BIN / 'PERF_SIM').is_file() or env('DAYAN_SIM_PERF_ARGS') == '1'
+        if args.perf and args.fuse_only:
+            raise RuntimeError('--perf requires the embedded backend')
+        if perf_qemu and not args.fuse_only:
+            command += ['-accel', 'tcg,thread=single', '-icount', 'shift=0,sleep=off']
         if (BIN / 'qemu-data').is_dir():
             command += ['-L', BIN / 'qemu-data']
         if args.elf:

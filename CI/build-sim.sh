@@ -12,7 +12,13 @@ elif (( $# )); then
 fi
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-work=${DAYAN_SIM_BUILD_DIR:-"$root/build/release"}
+perf_sim=${PERF_SIM:-0}
+case "$perf_sim" in
+    0) build_variant=; simulator_kind=functional ;;
+    1) build_variant=-perf; simulator_kind=performance ;;
+    *) printf 'PERF_SIM must be 0 or 1\n' >&2; exit 2 ;;
+esac
+work=${DAYAN_SIM_BUILD_DIR:-"$root/build/release$build_variant"}
 output=${DAYAN_SIM_OUTPUT_DIR:-"$root/build/dist"}
 qemu_source=${QEMU_DIR:-"$root/deps/QEMU"}
 dayan_source=${DAYAN_BASE_DIR:-"$root/deps/dayan-base"}
@@ -40,6 +46,10 @@ if [[ ! -f "$qemu_tree/system/dayan-embedded/platform.c" ]]; then
     echo "QEMU revision $qemu_ref lacks embedded Dayan support" >&2
     exit 1
 fi
+if (( perf_sim )) && [[ ! -f "$qemu_tree/include/hw/riscv/dayan-perf.h" ]]; then
+    echo "QEMU revision $qemu_ref lacks Dayan performance hooks" >&2
+    exit 1
+fi
 
 if [[ ! -f "$dayan_source/host/driver/Makefile" && -z ${DAYAN_BASE_DIR:-} ]]; then
     git -C "$root" submodule update --init deps/dayan-base
@@ -60,6 +70,13 @@ uram_size=$(awk '$2 == "DAYAN_V0_URAM_SIZE" { print $3 }' "$qemu_tree/include/hw
 device_config=(HARTS=8 "URAM_SIZE=$uram_size")
 base_targets=(host-driver)
 emu_targets=(embedded-libs)
+cmodel_build="$work/cmodel-objects/$qemu_ref"
+cmodel_objects="$cmodel_build"
+cmodel_bin="$work/cmodel-bin"
+if (( perf_sim )); then
+    cmodel_objects+="/perf"
+    cmodel_bin+="/perf"
+fi
 qemu_targets=(dl-riscv64-embedded)
 if (( ! device_tests )); then
     base_targets+=(device)
@@ -67,11 +84,11 @@ if (( ! device_tests )); then
     qemu_targets+=(dl-riscv64)
 fi
 "${unexport_build_flags[@]}" make -C "$dayan_base" -j "$jobs" "${base_targets[@]}" "${device_config[@]}"
-"${unexport_build_flags[@]}" make -C "$root" -j "$jobs" "${emu_targets[@]}" ARCH_FLAGS= BUILD_TYPE=Release \
-    BUILD_DIR="$work/cmodel-objects" OUTPUT_DIR="$work/cmodel-bin" \
+"${unexport_build_flags[@]}" make -C "$root" -j "$jobs" "${emu_targets[@]}" ARCH_FLAGS= BUILD_TYPE=Release PERF_SIM="$perf_sim" \
+    BUILD_DIR="$cmodel_build" OUTPUT_DIR="$work/cmodel-bin" \
     QEMU_DIR="$qemu_tree" QEMU_BIN="$qemu_tree/build/dl-riscv64" DAYAN_BASE_DIR="$dayan_base"
 dayan_host_libs="$dayan_base/build/host/driver"
-embedded_libs="$work/cmodel-objects/libDayanEmbedded.a,$dayan_host_libs/libDayanService.a,$dayan_host_libs/libDayanHal.a"
+embedded_libs="$cmodel_objects/libDayanEmbedded.a,$dayan_host_libs/libDayanService.a,$dayan_host_libs/libDayanHal.a"
 mkdir -p -- "$qemu_tree/build"
 (
     cd -- "$qemu_tree/build"
@@ -88,6 +105,7 @@ mkdir -p -- "$qemu_tree/build"
     "${unexport_build_flags[@]}" ninja "${qemu_targets[@]}"
 )
 if (( device_tests )); then
+    export DAYAN_SIM_PERF_ARGS="$perf_sim"
     exec "${unexport_build_flags[@]}" python3 "$root/CI/run-device-tests.py" \
         --sim "$root/scripts/dayan-sim" --qemu "$qemu_tree/build/dl-riscv64-embedded" \
         --dayan-base "$dayan_base" --output "$work/device-test-runs" \
@@ -95,15 +113,19 @@ if (( device_tests )); then
 fi
 if [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; then
     "${unexport_build_flags[@]}" make -C "$root" -j "$jobs" test ARCH_FLAGS= QEMU_DIR="$qemu_tree" \
-        BUILD_DIR="$work/test-objects" CFLAGS='-std=c11 -Wall -Wextra -O2' \
+        BUILD_DIR="$work/test-objects/$qemu_ref" PERF_SIM="$perf_sim" CFLAGS='-std=c11 -Wall -Wextra -O2' \
         CXXFLAGS='-std=c++20 -Wall -Wextra -O2' LDFLAGS='-lm -lpthread'
+fi
+if (( perf_sim )) && [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; then
+    "${unexport_build_flags[@]}" make -C "$root" -j "$jobs" perf-test ARCH_FLAGS= \
+        PERF_SIM=1 BUILD_DIR="$cmodel_build" DAYAN_BASE_DIR="$dayan_base" QEMU_DIR="$qemu_tree"
 fi
 
 stage=$(mktemp -d "$work/stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 package="$stage/dayan-sim"
 install -d "$package"/{firmware,lib,qemu-data,licenses}
-install -m 755 "$root/scripts/dayan-sim" "$work/cmodel-bin/dayan-emu" \
+install -m 755 "$root/scripts/dayan-sim" "$cmodel_bin/dayan-emu" \
     "$qemu_tree/build/dl-riscv64" "$qemu_tree/build/dl-riscv64-embedded" \
     "$dayan_host_libs/dayan_server" "$package/"
 install -m 644 "$root/scripts/dayan_gdb_symbols.py" "$package/"
@@ -114,7 +136,12 @@ git -C "$dayan_base" ls-files -z -- device | tar -C "$dayan_base" --null -T - -c
     | tar -C "$package/firmware/sources" -xf -
 printf '%s\n' "$dayan_base/device" > "$package/firmware/sources/build-path"
 install -m 644 "$dayan_base/build/host/driver/libDayanRuntime.so" "$package/lib/"
-install -m 644 "$root/README.md" "$package/"
+install -m 644 "$root/README.md" "$root/README-perf-arch.md" "$package/"
+if (( perf_sim )); then
+    touch "$package/PERF_SIM"
+    install -d "$package/perf-profiles"
+    install -m 644 "$root"/perf/profiles/*.json "$package/perf-profiles/"
+fi
 install -m 644 "$root/LICENSE" "$package/licenses/dayan-emu.txt"
 install -m 644 "$qemu_tree/COPYING" "$package/licenses/QEMU.txt"
 gdb=${DAYAN_SIM_GDB:-$(command -v gdb-multiarch || command -v riscv64-unknown-elf-gdb)}
@@ -170,8 +197,8 @@ if [[ ! "$version" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
     echo "Invalid archive version: $version" >&2
     exit 1
 fi
-printf 'Dayan functional simulator %s\nrvtng-cmodel %s\nQEMU %s\ndayan-base %s\n' \
-    "$version" "$(git -C "$root" rev-parse HEAD)" "$qemu_ref" \
+printf 'Dayan %s simulator %s\nrvtng-cmodel %s\nQEMU %s\ndayan-base %s\n' \
+    "$simulator_kind" "$version" "$(git -C "$root" rev-parse HEAD)" "$qemu_ref" \
     "$(git -C "$dayan_base" rev-parse HEAD)" > "$package/VERSION"
 "$package/dayan-sim" --help > /dev/null
 "$package/dayan-sim" --version
@@ -193,12 +220,23 @@ if [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
         fixture+=(--kernel "$object")
     done
     python3 "$root/CI/smoke-sim.py" "$package/dayan-sim" "${fixture[@]}"
+    if (( perf_sim )); then
+        clang --target=riscv64-unknown-elf -march=rv64imaf_zicsr -mabi=lp64 \
+            -nostdlib -fuse-ld=lld -Wl,-Ttext=0x80000000 \
+            "$root/tests/perf_pcu_smoke.S" -o "$stage/perf-pcu.elf"
+        RVT_PERF_PROFILE="$package/perf-profiles/small-1c2t.json" RVT_PERF_CPI_X1000=1500 \
+            "$package/dayan-sim" --run --elf "$stage/perf-pcu.elf"
+    fi
 fi
-archive="dayan-sim-$version-linux-$(uname -m).tar.gz"
+archive="dayan-sim-$version$build_variant-linux-$(uname -m).tar.gz"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$stage" -cf - dayan-sim \
     | gzip -n > "$stage/$archive"
 (cd -- "$stage" && sha256sum "$archive" > "$archive.sha256")
 mv -f -- "$stage/$archive" "$stage/$archive.sha256" "$output/"
+if (( perf_sim )); then
+    install -d "$output/perf-profiles"
+    install -m 644 "$package"/perf-profiles/*.json "$output/perf-profiles/"
+fi
 if [[ -f "$work/package/VERSION" && -x "$work/package/dayan-sim" ]]; then
     mv -T -- "$work/package" "$stage/previous-package"
 fi

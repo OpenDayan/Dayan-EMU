@@ -18,6 +18,9 @@
 #include "dayan_decoder.hpp"
 #include "utils.hpp"
 #include "vec.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 #include "resource_scheduler.hpp"
 #include "vec_convert.hpp"
 #include "vec_mul24.hpp"
@@ -36,7 +39,6 @@ namespace DAYAN {
 
 namespace {
 
-constexpr uint64_t VEC_CONTROL_DYNAMIC = 1ull << 40;
 constexpr uint64_t VEC_CONTROL_VALID_MASK = (1ull << 41) - 1;
 constexpr uint64_t VEC_URAM_ADDRESS_MASK = (uint64_t{1} << 21) - 1;
 constexpr uint64_t FLEXVEC_URAM_ALIGNMENT = 32;
@@ -1404,7 +1406,7 @@ vec_vfork_control_t vec_t::decode_control(uint64_t payload) const
     control.loop_end = (payload >> 16) & 0xff;
     control.epilogue1_end = (payload >> 24) & 0xff;
     control.epilogue0_end = (payload >> 32) & 0xff;
-    control.dynamic = (payload & VEC_CONTROL_DYNAMIC) != 0;
+    control.dynamic = (payload & dayan::vec_vfork_dynamic_mask) != 0;
     return control;
 }
 
@@ -1521,7 +1523,7 @@ void vec_t::handle_vfork(uint64_t payload,
 {
     vec_vfork_control_t control = decode_control(payload);
     uint64_t pending_unforked = inst_queue_head - inst_queue_fork_head;
-    uint64_t inst_count = control.dynamic ? pending_unforked : control.epilogue0_end;
+    uint64_t inst_count = dayan::vec_vfork_instruction_count(payload, pending_unforked);
 
     if(inst_count == 0) {
         debugf("VEC: ignore empty vfork\n");
@@ -1533,6 +1535,11 @@ void vec_t::handle_vfork(uint64_t payload,
         return;
     }
 
+#if DAYAN_PERF_SIM
+    // Publish fences for earlier forks before parking the issue thread on this one.
+    if (!scoreboard_fences.empty()) wait_for_retirement(block_retirement.snapshot());
+    if (!perf::await_work(perf::unit_t::vec)) return;
+#endif
     vec_vfork_req_t req;
     req.block_id = block_retirement.issue();
     req.start_slot = inst_queue_fork_head;

@@ -17,6 +17,7 @@
 #pragma once
 
 #include "dayan-intf.h"
+#include "thread_safe_queue.h"
 #include "hw/riscv/dayan-memory.h"
 
 #include <algorithm>
@@ -260,6 +261,17 @@ struct queued_tensor_inst_t {
     tensor_context_snapshot_t context = tensor_context_snapshot_t::defaults();
     bool context_write = false;
 };
+
+// Perf workers can park on virtual time. Keep host ingress independent of
+// those waits, while leaving the functional build's queue bounds intact.
+template<std::size_t Capacity>
+using tensor_ingress_queue_t = MPMCQueue<queued_tensor_inst_t,
+#if DAYAN_PERF_SIM
+    SIZE_MAX
+#else
+    Capacity
+#endif
+>;
 
 inline bool is_context_access(uint64_t inst)
 {

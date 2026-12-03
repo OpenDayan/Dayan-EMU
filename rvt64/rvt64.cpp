@@ -16,6 +16,9 @@
 
 #include "utils.hpp"
 #include "rvt64.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 #include "resource_scheduler.hpp"
 #include "rvt64_helper.hpp"
 #include "swizzle.hpp"
@@ -300,6 +303,9 @@ namespace DAYAN {
                 }
                 continue;
             }
+#if DAYAN_PERF_SIM
+            if (!perf::await_work(perf::unit_t::macro)) return;
+#endif
             {
                 rvt64_tcsr_t empty_tcsr{};
                 const auto physical_group = active_context.physical_group(

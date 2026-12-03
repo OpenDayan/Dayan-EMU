@@ -104,7 +104,7 @@ protected:
     bool copy_dram_data(uint64_t address, uint8_t* buffer, size_t size,
                         mmu_access_type_t access);
     // 私有指令队列
-    MPMCQueue<queued_tensor_inst_t, 128> inst_queue;
+    tensor_ingress_queue_t<128> inst_queue;
     // 私有 LSU buffer
     uint8_t* lsu_buffer;
     // 私有 TCSR

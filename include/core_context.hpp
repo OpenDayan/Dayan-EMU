@@ -29,7 +29,6 @@
 #include "tensor_context.hpp"
 #include "interrupt.hpp"
 #include "resource_scheduler.hpp"
-#include "perf_model.hpp"
 
 // Core context class
 class core_context_t {
@@ -75,11 +74,9 @@ public:
     // Fetch one instruction for this core (called from main loop)
     void fetch_one(int fdInstReq, int fdInstRsp, std::mutex& fdInstMutex);
     void issue(const dayan_pack_t& inst);
-    void print_perf_summary() const;
     void stop();
 
 private:
-    std::unique_ptr<DAYAN::perf_model_t> perf;
     ulong issue_global(const dayan_pack_t* inst);
 };
 

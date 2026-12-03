@@ -17,6 +17,9 @@
 #include "utils.hpp"
 #include "common.hpp"
 #include "lsu.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 #include "resource_scheduler.hpp"
 #include "swizzle.hpp"
 #include "dayan_decoder.hpp"
@@ -519,6 +522,9 @@ namespace DAYAN {
                 }
                 continue;
             }
+#if DAYAN_PERF_SIM
+            if (!perf::await_work(perf::unit_t::lsu)) return;
+#endif
             // DMA 指令执行
             {
                 const uint64_t group = DAYAN_LSU_DMA_GROUP(inst.inst);

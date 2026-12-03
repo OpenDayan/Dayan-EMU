@@ -9,6 +9,9 @@ default:
 
 build-dayan-sim:
   stage: build
+  parallel:
+    matrix:
+      - PERF_SIM: ["0", "1"]
   variables:
     GIT_SUBMODULE_STRATEGY: none
     JOBS: "16"
@@ -19,10 +22,9 @@ build-dayan-sim:
   script:
     - ./CI/build-sim.sh
   artifacts:
-    name: "dayan-sim-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+    name: "dayan-sim-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}-perf${PERF_SIM}"
     paths:
-      - build/dist/*.tar.gz
-      - build/dist/*.sha256
+      - build/dist/
     expire_in: 30 days
 
 publish-dayan-sim:

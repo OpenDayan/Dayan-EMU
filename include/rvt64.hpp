@@ -61,7 +61,7 @@ public:
 
 protected:
     // 私有指令队列
-    MPMCQueue<queued_tensor_inst_t, 128> inst_queue;
+    tensor_ingress_queue_t<128> inst_queue;
     // URAM
     uint8_t* uram;
     // TCSR

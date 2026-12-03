@@ -332,7 +332,7 @@ protected:
     bool inst_queue_has_space() const;
     vec_vfork_control_t decode_control(uint64_t payload) const;
 
-    MPMCQueue<queued_tensor_inst_t, 128> issue_queue;
+    tensor_ingress_queue_t<128> issue_queue;
     MPMCQueue<vec_vfork_req_t, 16> vfork_queue;
     MPMCQueue<vec_resp_t, 16> resp_queue;
     vec_sparse_memory_t sparse_memory;

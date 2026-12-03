@@ -16,6 +16,9 @@
 
 #include "core_context.hpp"
 #include "dayan_decoder.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 
 // Constructor: Initialize all core components
 core_context_t::core_context_t(int id, int fdMsg, std::mutex& msgMutex,
@@ -42,9 +45,6 @@ core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
                                size_t cluster_core_count, DAYAN::resource_cluster_t& resource_cluster,
                                size_t dram_size, uint64_t dram_base)
     : core_id(id), uram(uram) {
-    if (DAYAN::perf_model_t::requested()) {
-        perf = std::make_unique<DAYAN::perf_model_t>();
-    }
     top = std::make_unique<DAYAN::exec_unit_t>();
     tensor_context = std::make_unique<DAYAN::tensor_context_t>();
     interrupts = std::make_unique<DAYAN::interrupt_controller_t>(std::move(interrupt));
@@ -113,7 +113,12 @@ core_context_t::core_context_t(int id, DAYAN::commit_call_back_f commit,
     });
 
     // Start execution threads
+#if DAYAN_PERF_SIM
+    auto execute = [id](auto* unit) {
+        DAYAN::perf::bind_worker(static_cast<unsigned>(id));
+#else
     auto execute = [](auto* unit) {
+#endif
         try {
             unit->execute();
         } catch (const DAYAN::queue_stopped_t&) {
@@ -247,14 +252,5 @@ void core_context_t::issue(const dayan_pack_t& inst) {
     }
     if(v != 1) {
         debugf("Core %d: Warning: Inst %lx Issued %ld times.\n", core_id, inst.inst, v);
-    }
-    if (perf) {
-        perf->account_issue(core_id, inst, v);
-    }
-}
-
-void core_context_t::print_perf_summary() const {
-    if (perf) {
-        perf->print_summary(core_id);
     }
 }

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "scheduler": {
+    "cpi_x1000": 1000,
+    "uram_bw_n": 16,
+    "dram_read_bw_x100": 4250,
+    "dram_write_bw_x100": 2790,
+    "dram_linear_read_bw_x100": 2600,
+    "dram_strided_read_latency": 120,
+    "dram_read_latency": 310,
+    "dram_write_latency": 116,
+    "dram_read_tail_latency": 0,
+    "dram_write_tail_latency": 0,
+    "lsu_uram_startup_latency": 0,
+    "lsu_uram_tail_latency": 0,
+    "mat_tail_latency": 0,
+    "vec_cpi_x1000": 1000,
+    "vec_startup_latency": 0,
+    "vec_tail_latency": 0
+  },
+  "mat": {
+    "tile_m": 4,
+    "tile_n": 8,
+    "tile_k_16bit": 16,
+    "tile_k_8bit": 32,
+    "tile_k_4bit": 128,
+    "cohort_tiles_m": 2,
+    "cohort_tiles_n": 2,
+    "phase_reference_m": 32,
+    "phase_reference_n": 16
+  },
+  "legacy": {
+    "RVT_PERF_MAT_V2_PHASE_X100": 1600,
+    "RVT_PERF_LSU_ALT_FACTOR": 100,
+    "RVT_PERF_LSU_CHAIN_FACTOR": 100,
+    "RVT_PERF_TCSR_WRITE_LATENCY": 6,
+    "RVT_PERF_TCSR_READ_LATENCY": 15
+  }
+}

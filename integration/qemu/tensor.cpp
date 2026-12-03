@@ -2,6 +2,10 @@
 #include "core_context.hpp"
 #include "hw/riscv/dayan-embedded.h"
 
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
+
 #include <memory>
 #include <vector>
 
@@ -14,7 +18,6 @@ struct tensor_threads {
     ~tensor_threads() {
         for (auto& core : cores) core->stop();
         for (auto& dispatcher : dispatchers) dispatcher.join();
-        for (const auto& core : cores) core->print_perf_summary();
     }
 };
 
@@ -38,6 +41,9 @@ extern "C" bool dayan_tensor_start(const dayan_embedded_memory* memory,
                 memory->dram, memory->uram[i], memory->uram, memory->cores,
                 instance->resources, memory->dram_size));
         }
+#if DAYAN_PERF_SIM
+        if (!DAYAN::perf::start(memory->cores)) return false;
+#endif
         tensor = std::move(instance);
         for (auto& core : tensor->cores) {
             tensor->dispatchers.emplace_back([unit = core.get(), wait = callbacks->wait_instruction] {
@@ -58,7 +64,13 @@ extern "C" bool dayan_tensor_start(const dayan_embedded_memory* memory,
 
 extern "C" void dayan_tensor_stop(void)
 {
+#if DAYAN_PERF_SIM
+    DAYAN::perf::cancel_waits();
+#endif
     tensor.reset();
+#if DAYAN_PERF_SIM
+    DAYAN::perf::stop();
+#endif
 }
 
 extern "C" bool dayan_tensor_clear_resources(uint32_t mask)

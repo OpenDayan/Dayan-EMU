@@ -17,6 +17,9 @@
 #include "utils.hpp"
 #include "common.hpp"
 #include "mat.hpp"
+#if DAYAN_PERF_SIM
+#include "perf.hpp"
+#endif
 #include "resource_scheduler.hpp"
 #include "fputils.hpp"
 #include "swizzle.hpp"
@@ -918,6 +921,10 @@ void mat_t::execute(void) {
             continue;
         }
 
+#if DAYAN_PERF_SIM
+        if (!perf::await_work(perf::unit_t::mat))
+            return;
+#endif
         const uint64_t a = inst.rs1 & kUramAddressMask;
         const uint64_t b = inst.rs2 & kUramAddressMask;
         const uint64_t c = inst.rd & kUramAddressMask;
