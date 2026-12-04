@@ -19,7 +19,7 @@
 BUILD_DIR ?= ../build/tests
 TARGETS := $(BUILD_DIR)/tensor_context_interrupt_test $(BUILD_DIR)/vec_scalar_test $(BUILD_DIR)/vec_unary_test $(BUILD_DIR)/vec_sfu_execution_test $(BUILD_DIR)/vec_convert_test $(BUILD_DIR)/vec_convert_execution_test $(BUILD_DIR)/vec_mul24_test $(BUILD_DIR)/vec_minmax_execution_test $(BUILD_DIR)/vec_channel_stride_test $(BUILD_DIR)/vec_shuffle_test $(BUILD_DIR)/vec_shuffle_execution_test $(BUILD_DIR)/vec_block_retirement_test $(BUILD_DIR)/mmu_test
 TARGETS += $(BUILD_DIR)/resource_scheduler_test $(BUILD_DIR)/resource_integration_test
-TARGETS += $(BUILD_DIR)/macro_address_validation_test
+TARGETS += $(BUILD_DIR)/macro_address_validation_test $(BUILD_DIR)/macro_sfu_execution_test
 TARGETS += $(BUILD_DIR)/vec_sparse_memory_test
 TARGETS += $(BUILD_DIR)/vec_loop_execution_test
 TARGETS += $(BUILD_DIR)/shared_mapping_test
@@ -65,6 +65,10 @@ $(BUILD_DIR)/vec_scalar_test: vec_scalar_test.cpp ../include/vec_scalar.hpp ../i
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< -o $@
 
 $(BUILD_DIR)/macro_address_validation_test: macro_address_validation_test.cpp ../rvt64/rvt64.cpp ../utils/interrupt.cpp $(wildcard ../include/*.hpp)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../rvt64/rvt64.cpp ../utils/interrupt.cpp $(LDFLAGS) -pthread -o $@
+
+$(BUILD_DIR)/macro_sfu_execution_test: macro_sfu_execution_test.cpp ../rvt64/rvt64.cpp ../utils/interrupt.cpp $(wildcard ../include/*.hpp) ../include/thread_safe_queue.h
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../rvt64/rvt64.cpp ../utils/interrupt.cpp $(LDFLAGS) -pthread -o $@
 

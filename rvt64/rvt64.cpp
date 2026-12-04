@@ -219,8 +219,7 @@ namespace DAYAN {
             uint8_t group = (inst.inst >> 12) & 0x7;
             uint8_t extension = (inst.inst >> 25) & 0x7f;
             uint8_t data_type = (inst.inst >> 32) & 0xff;
-            uint8_t operation = extension == DAYAN_MACRO_EXT_SFU
-                ? RVT64_SFU_OP(inst.inst) : RVT64_ELEM_OP(inst.inst);
+            const uint8_t operation = RVT64_ELEM_OP(inst.inst);
             uint8_t Bd = (inst.inst >> 46) & 0x3;
 
             uint8_t src_type = (inst.inst >> 32) & 0xff;
@@ -431,8 +430,9 @@ namespace DAYAN {
                                 break;
                         }
                         break;
-                    case DAYAN_MACRO_EXT_SFU:
-                        switch (operation) {
+                    case DAYAN_MACRO_EXT_SFU: {
+                        const uint8_t sfu_operation = RVT64_SFU_OP(inst.inst);
+                        switch (sfu_operation) {
                             case TX_SFU_LOG2: // tx.sfu.log2
                                 rvt64_handle_unary_operation<float, float>(
                                         [](auto x) -> float { return log2f(x); },
@@ -470,10 +470,11 @@ namespace DAYAN {
                                     );
                                 break;
                             default:
-                                debugf("RVT64: Unsupport tx.sfu op==%d!\n", operation);
+                                debugf("RVT64: unsupported tx.sfu op %d\n", sfu_operation);
                                 break;
                         }
                         break;
+                    }
                     case DAYAN_MACRO_EXT_REDUCE:
                         switch(data_type){
                             case DAYAN_TYPE_S32: // S32
