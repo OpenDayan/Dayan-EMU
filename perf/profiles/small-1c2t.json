@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "scheduler": {
-    "cpi_x1000": 1000,
+    "cpi_x1000": 2000,
     "clock_lead_cycles": 30,
     "uram_bw_n": 16,
     "dram_read_bw_x100": 4250,
@@ -15,7 +15,7 @@
     "lsu_uram_startup_latency": 0,
     "lsu_uram_tail_latency": 0,
     "mat_tail_latency": 0,
-    "vec_cpi_x1000": 1000,
+    "vec_cpi_x1000": 1667,
     "vec_startup_latency": 0,
     "vec_tail_latency": 0
   },
