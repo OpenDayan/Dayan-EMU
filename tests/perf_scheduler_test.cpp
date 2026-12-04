@@ -230,17 +230,22 @@ int main() {
     require(read(pipeline.pcu(), 0, NPU_PCU_LSU_READ) == 0, "startup consumes no bandwidth");
     pipeline.advance(17);
     pipeline.pcu().latch(pipeline.now());
+    require(read(pipeline.pcu(), 0, NPU_PCU_LSU_READ) == 4 &&
+            read(pipeline.pcu(), 0, NPU_PCU_LSU_WRITE) == 4 &&
+            pipeline.completed(0, unit_t::lsu) == 0, "second startup waits for the first startup");
+    pipeline.advance(22);
+    pipeline.pcu().latch(pipeline.now());
     require(read(pipeline.pcu(), 0, NPU_PCU_LSU_READ) == 8 &&
             read(pipeline.pcu(), 0, NPU_PCU_LSU_WRITE) == 8 &&
-            pipeline.completed(0, unit_t::lsu) == 0, "transfers overlap startup and tail");
+            pipeline.completed(0, unit_t::lsu) == 0, "second transfer overlaps the first tail");
     pipeline.finish(0, unit_t::lsu, first);
     require(pipeline.now() == 24 && pipeline.completed(0, unit_t::lsu) == first,
             "the first DMA finishes after its own tail");
     pipeline.finish(0, unit_t::lsu, second);
-    require(pipeline.now() == 28, "consecutive DMA pays one startup and tail on the critical path");
+    require(pipeline.now() == 35, "both tails run in FIFO order on the tail stage");
     const auto after_barrier = pipeline.submit(0, pipeline.now(), d2d);
     pipeline.finish(0, unit_t::lsu, after_barrier);
-    require(pipeline.now() == 52, "DMA issued after waiting pays all three phases");
+    require(pipeline.now() == 59, "DMA issued after waiting pays all three phases");
 
     scheduler_t ordered(1, dma_config);
     const auto long_tail = ordered.submit(0, 0, d2d);
@@ -249,8 +254,11 @@ int main() {
     ordered.advance(21);
     require(ordered.completed(0, unit_t::lsu) == 0, "a short tail cannot overtake an earlier DMA");
     ordered.finish(0, unit_t::lsu, long_tail);
-    require(ordered.now() == 24 && ordered.completed(0, unit_t::lsu) == short_tail,
-            "a late startup leaves a transfer gap while retirement remains ordered");
+    require(ordered.now() == 24 && ordered.completed(0, unit_t::lsu) == long_tail,
+            "the second tail starts when the first tail releases the stage");
+    ordered.finish(0, unit_t::lsu, short_tail);
+    require(ordered.now() == 25 && ordered.completed(0, unit_t::lsu) == short_tail,
+            "a short tail still takes its full duration");
 
     require(start_with_profile(unpaced), "runtime initialization");
     const uint64_t cycle = dayan_perf_submit(0, 4, 0x0800200b, 0, 0, 0);

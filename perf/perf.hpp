@@ -45,7 +45,7 @@ struct memory_config_t {
 struct command_t {
     unit_t unit = unit_t::unknown;
     std::vector<block_t> blocks;
-    // Startup starts at issue. Tail starts after the final budget block.
+    // Startup, main work, and tail each run in FIFO order on their own stage.
     uint32_t startup_cycles = 0;
     uint32_t tail_cycles = 0;
 };
@@ -100,6 +100,7 @@ private:
     struct lane_t {
         std::deque<queued_block_t> queue;
         std::deque<retirement_t> retiring;
+        uint64_t startup_available_at = 0;
         uint64_t progress = 0;
         uint64_t remainder = 0;
         uint64_t divisor = 1;

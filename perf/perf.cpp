@@ -76,11 +76,13 @@ uint64_t scheduler_t::submit(unsigned hart, uint64_t cycle, command_t command) {
     for (const auto& block : command.blocks)
         if (block.cycles == 0)
             throw std::invalid_argument("perf budget blocks require at least one cycle");
-    const auto ready_at = after_delay(cycle, command.startup_cycles);
+    const auto startup_at = std::max(cycle, lane.startup_available_at);
+    const auto ready_at = after_delay(startup_at, command.startup_cycles);
     for (auto& block : command.blocks) {
         const auto tail = &block == &command.blocks.back() ? command.tail_cycles : 0;
         lane.queue.push_back({std::move(block), ready_at, tail});
     }
+    lane.startup_available_at = ready_at;
     if (idle && ready_at == cycle)
         start(hart, lane.queue.front().budget);
     return lane.executed + lane.queue.size();
@@ -108,10 +110,9 @@ void scheduler_t::advance_lane(unsigned hart, lane_t& lane, uint64_t span) {
     }
     if (done) {
         const auto end = now_ + span;
-        auto retire_at = after_delay(end, queued.tail_cycles);
-        // Keep completion ordered while the next command starts its main work.
-        if (!lane.retiring.empty())
-            retire_at = std::max(retire_at, lane.retiring.back().cycle);
+        // Main work can continue while the tail stage drains its FIFO.
+        const auto tail_at = lane.retiring.empty() ? end : std::max(end, lane.retiring.back().cycle);
+        const auto retire_at = after_delay(tail_at, queued.tail_cycles);
         ++lane.executed;
         if (retire_at == end)
             lane.completed = lane.executed;
