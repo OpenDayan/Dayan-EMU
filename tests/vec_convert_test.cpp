@@ -14,11 +14,13 @@
  * See the Mulan PSL v2 for more details.
 ***************************************************************************************/
 
+#include "fputils.hpp"
 #include "vec_convert.hpp"
 #include "vec_shuffle.hpp"
 #include "vec_unary.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -219,6 +221,39 @@ bool check_bf16_fp32()
     return true;
 }
 
+bool check_fp_utils_narrowing()
+{
+    constexpr struct {
+        uint32_t fp32;
+        uint16_t bf16;
+        uint16_t fp16;
+    } cases[] = {
+        {0x7f800000, 0x7f80, 0x7c00}, // +Inf
+        {0xff800000, 0xff80, 0xfc00}, // -Inf
+        {0xffa12345, 0xffe1, 0xff09}, // Quiet a NaN and preserve its sign and high payload bits.
+        {0x40401800, 0x4040, 0x4201}, // FP16 above halfway
+        {0x3f801000, 0x3f80, 0x3c00}, // FP16 tie rounds down to even.
+        {0x3f803000, 0x3f80, 0x3c02}, // FP16 tie rounds up to even.
+        {0x477fefff, 0x4780, 0x7bff}, // Just below FP16 overflow
+        {0x477ff000, 0x4780, 0x7c00}, // FP16 overflow at 65520
+        {0x33800000, 0x3380, 0x0001}, // Minimum FP16 subnormal
+        {0x33000000, 0x3300, 0x0000}, // FP16 underflow tie
+        {0x33000001, 0x3300, 0x0001}, // Just above the FP16 underflow tie
+        {0x387fe000, 0x3880, 0x0400}, // Round to the minimum normal FP16 value.
+        {0x80000000, 0x8000, 0x8000}, // -0
+        {0x00008000, 0x0000, 0x0000}, // BF16 underflow tie
+        {0x00008001, 0x0001, 0x0000}, // Just above the BF16 underflow tie
+    };
+    for(const auto& [fp32, bf16, fp16] : cases) {
+        const float input = std::bit_cast<float>(fp32);
+        if(FP32ToBF16(input) != bf16 || FP32ToFP16(input) != fp16) {
+            std::cerr << "FP32 narrowing mismatch for input 0x" << std::hex << fp32 << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
 bool check_bf16_mxfp8()
 {
     std::array<uint16_t, 32> ones{};
@@ -372,6 +407,7 @@ int main()
 {
     if(!check_decode() || !check_s32_fp32() || !check_fp32_s32()
        || !check_fp16_fp32() || !check_fp32_fp16() || !check_bf16_fp32()
+       || !check_fp_utils_narrowing()
        || !check_bf16_mxfp8() || !check_packed_widening()
        || !check_lane_semantics_and_unsupported()) {
         return 1;

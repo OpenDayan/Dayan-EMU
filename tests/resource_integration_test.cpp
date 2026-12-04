@@ -94,6 +94,48 @@ public:
         assert(read(core, RESOURCE_TOKEN_EXT) == role);
     }
 
+    void test_macro_convert_rne()
+    {
+        constexpr uint64_t source = 0x1000;
+        constexpr uint64_t bf16_destination = source + 256;
+        constexpr uint64_t fp16_destination = bf16_destination + 128;
+        constexpr uint64_t token = 0x701;
+        // Twelve inputs and RTL result pairs from macro_convert_edge_test.
+        constexpr struct {
+            uint32_t fp32;
+            uint16_t bf16;
+            uint16_t fp16;
+        } pattern[] = {
+            {0x00000000, 0x0000, 0x0000}, {0x3f800000, 0x3f80, 0x3c00},
+            {0x477fe000, 0x4780, 0x7bff}, {0x477fc000, 0x4780, 0x7bfe},
+            {0x38800000, 0x3880, 0x0400}, {0x7f7fffff, 0x7f80, 0x7c00},
+            {0x7f800000, 0x7f80, 0x7c00}, {0x7fc00000, 0x7fc0, 0x7e00},
+            {0x3f802000, 0x3f80, 0x3c01}, {0x40401800, 0x4040, 0x4201},
+            {0x3f801000, 0x3f80, 0x3c00}, {0x3f803000, 0x3f80, 0x3c02},
+        };
+        std::array<uint32_t, 64> input;
+        for(size_t i = 0; i < input.size(); ++i) {
+            input[i] = pattern[i % std::size(pattern)].fp32;
+        }
+        std::memcpy(uram_[0].data() + source, input.data(), sizeof(input));
+
+        constexpr uint64_t convert = RVT_OPCODE_64 | (uint64_t{DAYAN_MACRO_EXT_CONVERT} << 25);
+        write(0, 0, input.size() - 1, DAYAN_UNIT_MACRO);
+        dispatch(0, convert | (uint64_t{DAYAN_TYPE_BF16} << 40), bf16_destination, source);
+        dispatch(0, convert | (uint64_t{DAYAN_TYPE_FP16} << 40), fp16_destination, source);
+        write(0, DAYAN_UNIT_MACRO, token);
+        pop(0, token);
+
+        for(size_t i = 0; i < input.size(); ++i) {
+            const auto& expected = pattern[i % std::size(pattern)];
+            uint16_t bf16, fp16;
+            std::memcpy(&bf16, uram_[0].data() + bf16_destination + i * sizeof(bf16), sizeof(bf16));
+            std::memcpy(&fp16, uram_[0].data() + fp16_destination + i * sizeof(fp16), sizeof(fp16));
+            assert(bf16 == expected.bf16 && fp16 == expected.fp16);
+        }
+        assert(read(0, 33, INTERRUPT_TCSR_UNIT) == 0);
+    }
+
     void test_mmu_resource_chain()
     {
         constexpr uint64_t root = MMU_DRAM_BASE;
@@ -221,6 +263,7 @@ int main()
 {
     alarm(30);
     resource_core_test_t test;
+    test.test_macro_convert_rne();
     test.test_phase_reuse();
     test.test_mmu_resource_chain();
     assert(test.read(0, TENSOR_RESOURCE_CONTEXT_ADDRESS) == 0x200400);

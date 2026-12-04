@@ -80,7 +80,7 @@ $(BUILD_DIR)/vec_sfu_execution_test: vec_sfu_execution_test.cpp ../emu/vec.cpp .
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/vec.cpp ../utils/interrupt.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/vec_convert_test: vec_convert_test.cpp ../include/vec_convert.hpp ../include/vec_shuffle.hpp ../include/vec_unary.hpp
+$(BUILD_DIR)/vec_convert_test: vec_convert_test.cpp ../include/fputils.hpp ../include/vec_convert.hpp ../include/vec_shuffle.hpp ../include/vec_unary.hpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< -o $@
 
