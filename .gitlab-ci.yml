@@ -1,4 +1,5 @@
 stages:
+  - test
   - build
   - release
 
@@ -7,23 +8,37 @@ default:
     - k3s
   image: "$CI_REGISTRY/rvnpu/npu-env:ci-2026.09.09"
 
-build-dayan-sim:
-  stage: build
+.dayan-sim-matrix:
   parallel:
     matrix:
       - PERF_SIM: ["0", "1"]
   variables:
     GIT_SUBMODULE_STRATEGY: none
     JOBS: "16"
-    DAYAN_SIM_SMOKE: "1"
+  before_script:
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@git.rvnpu.cn/rvnpu/".insteadOf "https://git.rvnpu.cn/rvnpu/"
+
+test-dayan-sim:
+  extends: .dayan-sim-matrix
+  stage: test
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       variables:
         DAYAN_HOST_TESTS: "1"
     - when: on_success
-  before_script:
-    - git config --global --add safe.directory "$CI_PROJECT_DIR"
-    - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@git.rvnpu.cn/rvnpu/".insteadOf "https://git.rvnpu.cn/rvnpu/"
+  script:
+    - ./CI/build-sim.sh --test
+
+build-dayan-sim:
+  extends: .dayan-sim-matrix
+  stage: build
+  variables:
+    DAYAN_SIM_TEST: "0"
+    DAYAN_SIM_SMOKE: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: on_success
   script:
     - ./CI/build-sim.sh
   artifacts:

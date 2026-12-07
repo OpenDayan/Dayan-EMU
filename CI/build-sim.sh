@@ -3,11 +3,13 @@ set -euo pipefail
 ulimit -c 0
 
 device_tests=0
-if [[ ${1:-} == --device-tests ]]; then
-    device_tests=1
-    shift
-elif (( $# )); then
-    echo "Usage: $0 [--device-tests [TEST ...]]" >&2
+test_only=0
+case "${1:-}" in
+    --device-tests) device_tests=1; shift ;;
+    --test) test_only=1; shift ;;
+esac
+if (( ! device_tests && $# )); then
+    echo "Usage: $0 [--test | --device-tests [TEST ...]]" >&2
     exit 2
 fi
 
@@ -23,9 +25,12 @@ output=${DAYAN_SIM_OUTPUT_DIR:-"$root/build/dist"}
 qemu_source=${QEMU_DIR:-"$root/deps/QEMU"}
 dayan_source=${DAYAN_BASE_DIR:-"$root/deps/dayan-base"}
 jobs=${JOBS:-16}
-mkdir -p -- "$work" "$output"
+mkdir -p -- "$work"
 work=$(realpath -- "$work")
-output=$(realpath -- "$output")
+if (( ! test_only )); then
+    mkdir -p -- "$output"
+    output=$(realpath -- "$output")
+fi
 exec 9>"$work/.build.lock"
 flock 9
 qemu_source=$(realpath -m -- "$qemu_source")
@@ -111,12 +116,12 @@ if (( device_tests )); then
         --dayan-base "$dayan_base" --output "$work/device-test-runs" \
         --build-jobs "$jobs" --uram-size "$uram_size" "$@"
 fi
-if [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; then
+if (( test_only )) || [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; then
     "${unexport_build_flags[@]}" make -C "$root" -j "$jobs" test ARCH_FLAGS= QEMU_DIR="$qemu_tree" \
         BUILD_DIR="$work/test-objects/$qemu_ref" PERF_SIM="$perf_sim" CFLAGS='-std=c11 -Wall -Wextra -O2' \
         CXXFLAGS='-std=c++20 -Wall -Wextra -O2' LDFLAGS='-lm -lpthread'
 fi
-if (( perf_sim )) && [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; then
+if (( perf_sim )) && { (( test_only )) || [[ ${DAYAN_SIM_TEST:-1} == 1 ]]; }; then
     "${unexport_build_flags[@]}" make -C "$root" -j "$jobs" perf-test ARCH_FLAGS= \
         PERF_SIM=1 BUILD_DIR="$cmodel_build" DAYAN_BASE_DIR="$dayan_base" QEMU_DIR="$qemu_tree"
 fi
@@ -204,7 +209,7 @@ printf 'Dayan %s simulator %s\nrvtng-cmodel %s\nQEMU %s\ndayan-base %s\n' \
 "$package/dayan-sim" --version
 "${gdb_environment[@]}" "$package/gdb-multiarch" --data-directory="$package/gdb-data" \
     -nx -batch -ex 'set architecture riscv:rv64' > /dev/null
-if [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
+if (( test_only )) || [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
     "${unexport_build_flags[@]}" make -C "$dayan_base/host/driver" -j "$jobs" consecutive-launch-test-bin
     "${unexport_build_flags[@]}" make -C "$dayan_base/device" -j "$jobs" "${device_config[@]}" \
         ../build/device_tests/smoke_test/smoke_test.elf
@@ -233,6 +238,9 @@ if [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
         printf '%s\n' '{"schema_version":2,"scheduler":{"cpi_x1000":1500}}' > "$stage/perf-pcu.json"
         RVT_PERF_PROFILE="$stage/perf-pcu.json" "$package/dayan-sim" --run --elf "$stage/perf-pcu.elf"
     fi
+fi
+if (( test_only )); then
+    exit 0
 fi
 archive="dayan-sim-$version$build_variant-linux-$(uname -m).tar.gz"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$stage" -cf - dayan-sim \
