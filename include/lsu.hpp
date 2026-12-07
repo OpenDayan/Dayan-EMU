@@ -129,6 +129,12 @@ protected:
     tensor_context_t* context;
     interrupt_controller_t* interrupts;
     tensor_context_snapshot_t active_context;
+    // Generation-checked 4 KiB page translation cache for D-side DMA bursts.
+    uint64_t xlate_cache_gen_ = 0;
+    uint64_t xlate_cache_va_page_ = 0;
+    uint64_t xlate_cache_pa_page_ = 0;
+    mmu_access_type_t xlate_cache_access_ = mmu_access_type_t::read;
+    bool xlate_cache_valid_ = false;
 };
 
 }

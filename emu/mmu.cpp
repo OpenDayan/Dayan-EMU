@@ -55,6 +55,7 @@ mmu_t::mmu_t(mmu_pte_reader_t reader)
     dayan_mmu_core_init(&core_);
     bridge_.fn = std::move(reader);
     dayan_mmu_core_set_reader(&core_, &mmu_t::pte_trampoline, &bridge_);
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 mmu_t::mmu_t(uint8_t* dram, size_t dram_size, uint64_t dram_base)
@@ -134,8 +135,9 @@ mmu_translation_result_t mmu_t::translate(const mmu_request_t& request)
 {
     // Config-only image: the core reads TLB/PDC/transport from core_ and
     // masks the config fields into its own copy.
+    // Only config fields are consumed by dayan_mmu_core_translate_full;
+    // avoid zeroing the ~62 KiB TLB/PDC arrays on every request.
     DayanMmuCore cfg;
-    std::memset(&cfg, 0, sizeof(cfg));
     cfg.global_asid = request.config.asid;
     cfg.ptw_base = request.config.ptw_base;
     cfg.n_fixmap_en = request.config.fixmap.n_enable;
@@ -166,12 +168,14 @@ void mmu_t::set_ptw_base(uint64_t value)
 {
     std::unique_lock lock(mutex_);
     core_.ptw_base = value & MMU_PA_MASK;
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 void mmu_t::set_global_asid(uint8_t value)
 {
     std::unique_lock lock(mutex_);
     core_.global_asid = value;
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 void mmu_t::set_fixmap(bool n_enable, uint64_t base, uint64_t size_pages)
@@ -180,6 +184,7 @@ void mmu_t::set_fixmap(bool n_enable, uint64_t base, uint64_t size_pages)
     core_.n_fixmap_en = n_enable;
     core_.fixmap_base = base & MMU_PA_MASK;
     core_.fixmap_size_pages = size_pages & MMU_PA_MASK;
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 void mmu_t::set_redirects(const mmu_fault_redirect_config_t& value)
@@ -192,12 +197,15 @@ void mmu_t::set_redirects(const mmu_fault_redirect_config_t& value)
     core_.redir[kRedirPtwError] = value.ptw_error & MMU_PA_MASK;
     core_.redir[kRedirDefault] = value.default_base & MMU_PA_MASK;
     core_.redir_offset_enable = value.offset_enable;
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 bool mmu_t::write_register(uint16_t address, uint32_t data)
 {
     std::unique_lock lock(mutex_);
-    return dayan_mmu_core_write_reg(&core_, address, data);
+    const bool ok = dayan_mmu_core_write_reg(&core_, address, data);
+    generation_.fetch_add(1, std::memory_order_release);
+    return ok;
 }
 
 uint32_t mmu_t::read_register(uint16_t address) const
@@ -210,6 +218,7 @@ void mmu_t::flush(bool asid_selective, uint8_t asid)
 {
     std::unique_lock lock(mutex_);
     dayan_mmu_core_flush(&core_, asid_selective, asid);
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 bool mmu_t::flush_done() const

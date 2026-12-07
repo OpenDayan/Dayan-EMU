@@ -297,6 +297,62 @@ static std::optional<mat_format_pair_t> decode_mat_formats(
     return mat_format_pair_t{*a, *b};
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+static void convert_bf16_contiguous(const uint8_t* __restrict__ src,
+                                    float* __restrict__ dst,
+                                    uint64_t count) {
+    for(uint64_t i = 0; i < count; ++i) {
+        uint16_t raw;
+        std::memcpy(&raw, src + i * sizeof(uint16_t), sizeof(raw));
+        const uint32_t bits = static_cast<uint32_t>(raw) << 16;
+        float val;
+        std::memcpy(&val, &bits, sizeof(val));
+        dst[i] = val;
+    }
+}
+
+static void decode_bf16_row_fast(
+    const uint8_t* uram,
+    uint64_t rowBase,
+    uint64_t swizzleMBS,
+    uint64_t firstK,
+    uint64_t count,
+    float* values) {
+    const uint64_t startAddr = rowBase + firstK * sizeof(uint16_t);
+    // When b == 0 (no swizzle), the entire row is contiguous in URAM.
+    if(((swizzleMBS >> 8) & 0xf) == 0) {
+        uint64_t phys = startAddr;
+        if(phys >= DAYAN_V0_URAM_BASE) {
+            phys -= DAYAN_V0_URAM_BASE;
+        }
+        if(phys <= DAYAN_V0_URAM_SIZE &&
+           count * sizeof(uint16_t) <= DAYAN_V0_URAM_SIZE - phys) {
+            convert_bf16_contiguous(uram + phys, values, count);
+            return;
+        }
+    }
+    // swizzle_addr only permutes bits [14:5], so every 32-byte chunk (16 BF16s)
+    // is contiguous in URAM!
+    uint64_t done = 0;
+    while(done < count) {
+        const uint64_t addr = startAddr + done * sizeof(uint16_t);
+        const uint64_t chunkOffset = addr & 31u;
+        const uint64_t chunkBytes = std::min<uint64_t>(
+            32u - chunkOffset, (count - done) * sizeof(uint16_t));
+        const uint64_t chunkElems = chunkBytes / sizeof(uint16_t);
+        const uint64_t phys = swizzle_addr(addr, swizzleMBS);
+        if(chunkElems > 0 && phys <= DAYAN_V0_URAM_SIZE - chunkBytes) {
+            convert_bf16_contiguous(uram + phys, values + done, chunkElems);
+            done += chunkElems;
+        } else {
+            values[done] = convert_bf16(uram, rowBase, firstK + done, swizzleMBS);
+            done += 1;
+        }
+    }
+}
+
 static void decode_row(
     const uint8_t* uram,
     uint64_t rowBase,
@@ -308,6 +364,10 @@ static void decode_row(
     float* values) {
     const mat_convert_fn_t convert = format.convert;
     if(!format.usesScale) {
+        if(convert == convert_bf16) {
+            decode_bf16_row_fast(uram, rowBase, swizzleMBS, firstK, count, values);
+            return;
+        }
         for(uint64_t subK = 0; subK < count; ++subK) {
             values[subK] = convert(
                 uram, rowBase, firstK + subK, swizzleMBS);
@@ -442,9 +502,10 @@ bool execute_matmul(
 
     // Resolve A/B converter function pointers once, convert each K block once,
     // and reuse one contiguous FP32 dot-product kernel for every format pair.
-    std::vector<float> aValues;
-    std::vector<float> bValues;
-    std::vector<float> cValues(M * N, 0.0f);
+    thread_local std::vector<float> aValues;
+    thread_local std::vector<float> bValues;
+    thread_local std::vector<float> cValues;
+    cValues.assign(M * N, 0.0f);
     if(acc) {
         for(uint64_t m = 0; m < M; ++m) {
             for(uint64_t n = 0; n < N; ++n) {
@@ -470,15 +531,19 @@ bool execute_matmul(
                 aValues.data() + m * kMatmulBlockK;
             for (uint64_t n = 0; n < N; ++n) {
                 float& sum = cValues[m * N + n];
+                const float* bRow =
+                    bValues.data() + n * kMatmulBlockK;
+#ifdef DEBUG
                 if (std::isnan(sum)) {
                     debugf("[ERROR] MAT: Encountered NaN in C input.\n");
                 }
-                const float* bRow =
-                    bValues.data() + n * kMatmulBlockK;
+#endif
                 sum = dot_product_contiguous(sum, aRow, bRow, count);
+#ifdef DEBUG
                 if (std::isnan(sum) || std::fabs(sum) >= 1e20f) {
                     debugf("[ERROR] MAT: Encountered NaN or a large result.\n");
                 }
+#endif
             }
         }
     }

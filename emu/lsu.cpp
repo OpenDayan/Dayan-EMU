@@ -159,9 +159,60 @@ namespace DAYAN {
         const uint64_t uram_alignment =
             tcsr->blockTranspose < 6 ? kUramPortBytes : 0;
 
+        const bool direct_dram_to_uram =
+            src_dram && !dst_dram && tcsr->blockTranspose == 6 &&
+            real_rows == output_rows &&
+            read_size == kLogicalRowBytes && write_size == kLogicalRowBytes &&
+            (tcsr->uramWriteSwizzleMBS & 0xf00ull) == 0;
         for(uint64_t dim2 = 0 ; dim2 <= tcsr->dim2; dim2++) {
             for(uint64_t dim1 = 0; dim1 <= tcsr->dim1; dim1++) {
                 for(uint64_t dim0 = 0; dim0 <= tcsr->dim0; dim0++) {
+                    if(direct_dram_to_uram) {
+                        const uint64_t src_base = src + dim0 * tcsr->inDim0Stride
+                            + dim1 * tcsr->inDim1Stride + dim2 * tcsr->inDim2Stride;
+                        const uint64_t dst_base = dst + dim0 * tcsr->outDim0Stride
+                            + dim1 * tcsr->outDim1Stride + dim2 * tcsr->outDim2Stride;
+                        bool fast_ok = true;
+                        for(uint64_t block = 0; block < output_rows; block++) {
+                            const uint64_t saddr = src_base + block * tcsr->inBlockStride;
+                            const uint64_t daddr = dst_base + block * tcsr->outBlockStride;
+                            // Only bypass lsu_buffer when destination is inside local URAM and
+                            // source does not straddle a 4 KiB page or target a remote URAM window.
+                            if(((saddr & (kMmuMinPageSize - 1)) <= kMmuMinPageSize - kLogicalRowBytes) &&
+                               ((daddr & (kUramPortBytes - 1)) == 0)) {
+                                uint64_t phys_src = 0;
+                                if(!translate_dram_address(saddr, mmu_access_type_t::read,
+                                                           kLogicalRowBytes, &phys_src)) {
+                                    debugf("Fault! Invalid D-side DMA source!\n");
+                                    return false;
+                                }
+                                if(tensor_uram_address(phys_src, kLogicalRowBytes) != nullptr) {
+                                    fast_ok = false;
+                                    break;
+                                }
+                                if(!check_uram_access(
+                                       daddr, kLogicalRowBytes,
+                                       interrupt_source_t::neodma_uram_write_range,
+                                       interrupt_source_t::neodma_uram_write_align,
+                                       uram_alignment,
+                                       tcsr->uramWriteSwizzleMBS)) {
+                                    return false;
+                                }
+                                const uint64_t phys_dst = swizzle_addr(daddr, 0);
+                                if(phys_dst <= DAYAN_V0_URAM_SIZE - kLogicalRowBytes) {
+                                    std::memcpy(uram + phys_dst,
+                                                dram + (phys_src - dram_base),
+                                                kLogicalRowBytes);
+                                    continue;
+                                }
+                            }
+                            fast_ok = false;
+                            break;
+                        }
+                        if(fast_ok) {
+                            continue;
+                        }
+                    }
                     // 拷贝源数据到 lsu buffer
                     for(uint64_t block = 0; block < output_rows; block++) {
                         uint8_t* row = lsu_buffer + block * kLogicalRowBytes;
@@ -213,10 +264,16 @@ namespace DAYAN {
                             // Write: [transpose][y][x]
                             // Read:  [y][transpose][x]
                             uint8_t transfer_buf[kLogicalRowBytes];
-                            for(uint64_t y = 0; y < transpose_size; y++) {
-                                for(uint64_t x = 0; x < elem_size; x++) {
-                                    transfer_buf[y * elem_size + x] =
-                                        lsu_buffer[(block + y) * kLogicalRowBytes + transpose * elem_size + x];
+                            if(transpose_size == 1) {
+                                std::memcpy(transfer_buf,
+                                            lsu_buffer + block * kLogicalRowBytes,
+                                            kLogicalRowBytes);
+                            } else {
+                                for(uint64_t y = 0; y < transpose_size; y++) {
+                                    for(uint64_t x = 0; x < elem_size; x++) {
+                                        transfer_buf[y * elem_size + x] =
+                                            lsu_buffer[(block + y) * kLogicalRowBytes + transpose * elem_size + x];
+                                    }
                                 }
                             }
                             const uint64_t addr = dst + (block + transpose) * tcsr->outBlockStride
@@ -290,13 +347,27 @@ namespace DAYAN {
 
         uint64_t translated = address;
         if(mmu) {
-            const mmu_translation_result_t result =
-                mmu->translate(address, access, mmu_port);
-            translated = result.pa;
-            if(!result.ok()) {
-                debugf("LSU: MMU fault=%u va=0x%lx redirect=0x%lx\n",
-                       static_cast<unsigned>(result.fault), address,
-                       translated);
+            const uint64_t gen = mmu->generation();
+            const uint64_t va_page = address & ~(kMmuMinPageSize - 1);
+            if(xlate_cache_valid_ && xlate_cache_gen_ == gen &&
+               xlate_cache_va_page_ == va_page && xlate_cache_access_ == access) {
+                translated = xlate_cache_pa_page_ | (address & (kMmuMinPageSize - 1));
+            } else {
+                const mmu_translation_result_t result =
+                    mmu->translate(address, access, mmu_port);
+                translated = result.pa;
+                if(result.ok()) {
+                    xlate_cache_gen_ = gen;
+                    xlate_cache_va_page_ = va_page;
+                    xlate_cache_pa_page_ = result.pa & ~(kMmuMinPageSize - 1);
+                    xlate_cache_access_ = access;
+                    xlate_cache_valid_ = true;
+                } else {
+                    xlate_cache_valid_ = false;
+                    debugf("LSU: MMU fault=%u va=0x%lx redirect=0x%lx\n",
+                           static_cast<unsigned>(result.fault), address,
+                           translated);
+                }
             }
         }
         translated &= MMU_PA_MASK;

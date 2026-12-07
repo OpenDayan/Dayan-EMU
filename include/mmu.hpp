@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <atomic>
 #include <shared_mutex>
 #include <vector>
 
@@ -136,6 +137,9 @@ public:
     mmu_t& operator=(const mmu_t&) = delete;
 
     mmu_config_snapshot_t snapshot() const;
+    uint64_t generation() const {
+        return generation_.load(std::memory_order_acquire);
+    }
     mmu_request_t capture_request(uint64_t va, mmu_access_type_t access,
                                   uint8_t port = 0) const;
 
@@ -188,6 +192,7 @@ private:
                                              uint8_t port);
 
     mutable std::shared_mutex mutex_;
+    std::atomic<uint64_t> generation_{1};
     DayanMmuCore core_;
     // The bridge must outlive every core_ PTW callback, so it lives in the
     // object and never moves; the callable itself rides inside the bridge.
