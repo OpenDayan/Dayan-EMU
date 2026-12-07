@@ -219,6 +219,12 @@ if [[ ${DAYAN_SIM_SMOKE:-0} == 1 ]]; then
             -c "$root/CI/kernel-debug-smoke.c" -o "$object"
         fixture+=(--kernel "$object")
     done
+    if [[ ${DAYAN_HOST_TESTS:-0} == 1 ]] && (( ! perf_sim )); then
+        host_tests_build="$work/host-tests/$dayan_ref"
+        "${unexport_build_flags[@]}" cmake -S "$dayan_base/host_tests" -B "$host_tests_build"
+        "${unexport_build_flags[@]}" cmake --build "$host_tests_build" --parallel "$jobs"
+        fixture+=(--host-tests "$host_tests_build/dayan-host-tests")
+    fi
     python3 "$root/CI/smoke-sim.py" "$package/dayan-sim" "${fixture[@]}"
     if (( perf_sim )); then
         clang --target=riscv64-unknown-elf -march=rv64imaf_zicsr -mabi=lp64 \

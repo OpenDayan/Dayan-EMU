@@ -16,6 +16,11 @@ build-dayan-sim:
     GIT_SUBMODULE_STRATEGY: none
     JOBS: "16"
     DAYAN_SIM_SMOKE: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        DAYAN_HOST_TESTS: "1"
+    - when: on_success
   before_script:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@git.rvnpu.cn/rvnpu/".insteadOf "https://git.rvnpu.cn/rvnpu/"

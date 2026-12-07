@@ -68,7 +68,7 @@ def check_baremetal(program, directory, elf, endpoint, environment):
     assert endpoint.is_socket()
 
 
-def smoke(program, directory, client, kernels, baremetal):
+def smoke(program, directory, client, kernels, baremetal, host_tests):
     for flag in ('--embedded', '--legacy'):
         removed = subprocess.run([program, flag], cwd=directory,
                                  capture_output=True, text=True, timeout=5)
@@ -96,6 +96,12 @@ def smoke(program, directory, client, kernels, baremetal):
         for process, endpoint, log in processes:
             wait_for(process, log, 'Dayan ready.')
             private_dirs.append(endpoint.readlink().parent)
+        if host_tests:
+            _, endpoint, _ = processes[1]
+            subprocess.run([host_tests], cwd=directory, check=True, timeout=120,
+                           env=dict(environment, DAYAN_SERVER_SOCKET=str(endpoint),
+                                    SIM_DAYAN_TESTS='*'))
+
         assert 'embedded backend, 1 cores' in processes[0][2].read_text()
         assert all(not (path / 'xdma').exists() and not list(path.glob('card0_dayan_*'))
                    for path in private_dirs)
@@ -152,9 +158,10 @@ if __name__ == '__main__':
     parser.add_argument('--client', type=Path)
     parser.add_argument('--kernel', action='append', type=Path, default=[])
     parser.add_argument('--baremetal', type=Path)
+    parser.add_argument('--host-tests', type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     if args.kernel and not args.client:
         parser.error('--kernel requires --client')
     with tempfile.TemporaryDirectory(prefix='dy-smoke-', dir='/tmp') as directory:
-        smoke(args.program.resolve(), Path(directory), args.client, args.kernel, args.baremetal)
+        smoke(args.program.resolve(), Path(directory), args.client, args.kernel, args.baremetal, args.host_tests)
     print('Simulator smoke passed')
