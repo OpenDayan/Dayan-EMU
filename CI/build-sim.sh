@@ -20,6 +20,17 @@ case "$perf_sim" in
     1) build_variant=-perf; simulator_kind=performance ;;
     *) printf 'PERF_SIM must be 0 or 1\n' >&2; exit 2 ;;
 esac
+if (( ! device_tests )); then
+    gdb=${DAYAN_SIM_GDB:-$(command -v gdb-multiarch || command -v riscv64-unknown-elf-gdb || true)}
+    if [[ -z "$gdb" ]] || ! command -v "$gdb" > /dev/null; then
+        echo "Missing RISC-V GDB: install gdb-multiarch (Ubuntu/Debian: sudo apt-get install gdb-multiarch), or set DAYAN_SIM_GDB to a RISC-V-capable GDB executable." >&2
+        exit 1
+    fi
+    if ! "$gdb" -nx -batch -ex 'set architecture riscv:rv64' > /dev/null 2>&1; then
+        echo "GDB '$gdb' cannot select riscv:rv64. Install gdb-multiarch or set DAYAN_SIM_GDB to a RISC-V-capable GDB executable." >&2
+        exit 1
+    fi
+fi
 work=${DAYAN_SIM_BUILD_DIR:-"$root/build/release$build_variant"}
 output=${DAYAN_SIM_OUTPUT_DIR:-"$root/build/dist"}
 qemu_source=${QEMU_DIR:-"$root/deps/QEMU"}
@@ -149,7 +160,6 @@ if (( perf_sim )); then
 fi
 install -m 644 "$root/LICENSE" "$package/licenses/dayan-emu.txt"
 install -m 644 "$qemu_tree/COPYING" "$package/licenses/QEMU.txt"
-gdb=${DAYAN_SIM_GDB:-$(command -v gdb-multiarch || command -v riscv64-unknown-elf-gdb)}
 gdb_data=$(LC_ALL=C "$gdb" -nx -batch -ex 'show data-directory' | sed -n 's/^.*"\(.*\)"\.$/\1/p')
 if [[ ! -d "$gdb_data" ]]; then
     echo "GDB data directory not found: $gdb_data" >&2

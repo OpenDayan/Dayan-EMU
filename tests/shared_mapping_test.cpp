@@ -15,6 +15,27 @@
 
 static constexpr size_t mapping_size = 4096;
 
+template <typename Operation>
+static void check_diagnostic(Operation operation, const char *expected) {
+    CHECK(fflush(stderr) == 0);
+    FILE *diagnostic = tmpfile();
+    CHECK(diagnostic != nullptr);
+    int saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0);
+    CHECK(dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+    bool rejected = operation();
+    CHECK(fflush(stderr) == 0);
+    CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    CHECK(close(saved_stderr) == 0);
+
+    CHECK(rejected);
+    CHECK(fseek(diagnostic, 0, SEEK_SET) == 0);
+    char message[512] = {};
+    CHECK(fread(message, 1, sizeof(message) - 1, diagnostic) > 0);
+    CHECK(strstr(message, expected) != nullptr);
+    CHECK(fclose(diagnostic) == 0);
+}
+
 static void check_shared(const char *name) {
     auto *backend = static_cast<unsigned char *>(backend_get_shm_ptr(name, mapping_size));
     CHECK(backend != nullptr);
@@ -50,8 +71,12 @@ int main() {
     CHECK(stat(path, &before) == 0);
     errno = 0;
     CHECK(dayan_mapping_open("/dram_shm_0", 1) == -1 && errno == EEXIST);
-    CHECK(backend_get_shm_ptr("/dram_shm_0", mapping_size * 2) == nullptr);
-    CHECK(frontend_get_shm_ptr_sized("/dram_shm_0", mapping_size * 2) == nullptr);
+    check_diagnostic([] {
+        return backend_get_shm_ptr("/dram_shm_0", mapping_size * 2) == nullptr;
+    }, "open shared memory failed:");
+    check_diagnostic([] {
+        return frontend_get_shm_ptr_sized("/dram_shm_0", mapping_size * 2) == nullptr;
+    }, "Invalid or undersized shared memory file '/dram_shm_0'");
     CHECK(stat(path, &after) == 0 && before.st_size == after.st_size);
     errno = 0;
     CHECK(dayan_mapping_open("/../bad", 1) == -1 && errno == EINVAL);

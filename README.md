@@ -4,6 +4,8 @@
 
 在 Linux 上使用与项目 CI 兼容的工具链。发布包构建需要 C++20、QEMU 构建依赖和 Dayan-base 的 RISC-V 固件工具链。
 
+打包还需要支持 RISC-V 的 GDB。Ubuntu/Debian 可运行 `sudo apt-get install gdb-multiarch` 安装；也可通过 `DAYAN_SIM_GDB=/path/to/gdb` 指定已有工具。
+
 ```sh
 make deps
 make sim             # 纯功能版，build/release/package/
