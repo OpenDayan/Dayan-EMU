@@ -1,7 +1,7 @@
 [submodule "deps/QEMU"]
 	path = deps/QEMU
-	url = https://git.rvnpu.cn/rvnpu/software/QEMU.git
+	url = ../QEMU.git
 	branch = rvtv2/stable
 [submodule "deps/dayan-base"]
 	path = deps/dayan-base
-	url = https://git.rvnpu.cn/rvnpu/software/dayan-base.git
+	url = ../dayan-base.git
