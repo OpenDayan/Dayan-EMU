@@ -35,7 +35,7 @@
 namespace DAYAN {
 
 static constexpr uint32_t VEC_INST_QUEUE_CAPACITY = 512;
-static constexpr uint32_t VEC_TCSR_COUNT = 69;
+static constexpr uint32_t VEC_TCSR_COUNT = 77;
 
 struct vec_iterator_t {
     uint64_t base = 0;
@@ -60,6 +60,8 @@ struct vec_tcsr_t {
     vec_iterator_t s[4]{};
     vec_iterator_t v[4]{};
     uint64_t uramChannelStride[4] = {32, 32, 32, 32};
+    uint64_t sSwizzleMBS[4]{};
+    uint64_t vSwizzleMBS[4]{};
 };
 
 static_assert(sizeof(vec_tcsr_t) == VEC_TCSR_COUNT * sizeof(uint64_t));
@@ -363,7 +365,9 @@ protected:
         20, 20, 20, 20, 20, 20, 20,
         20, 20, 20, 20, 20, 20, 20,
         20, 20, 20, 20, 20, 20, 20,
-        20, 20, 20, 20
+        22, 22, 22, 22, // 65-68: row size and byte stride
+        24, 24, 24, 24, // 69-72: scalar iterator swizzles
+        24, 24, 24, 24  // 73-76: vector iterator swizzles
     };
 };
 

@@ -22,6 +22,7 @@
 #include "perf.hpp"
 #endif
 #include "resource_scheduler.hpp"
+#include "swizzle.hpp"
 #include "vec_convert.hpp"
 #include "vec_mul24.hpp"
 #include "vec_scalar.hpp"
@@ -232,7 +233,8 @@ static inline void write_linear(const vec_thread_context_t& ctx, bool sparse, ui
 
 static bool check_flexvec_group(const vec_thread_context_t& ctx,
                                 uint64_t address, unsigned group,
-                                uint64_t access_bytes = FLEXVEC_URAM_GROUP_BYTES)
+                                uint64_t access_bytes = FLEXVEC_URAM_GROUP_BYTES,
+                                uint64_t alignment = FLEXVEC_URAM_ALIGNMENT)
 {
     if(ctx.interrupts == nullptr) {
         return true;
@@ -243,7 +245,7 @@ static bool check_flexvec_group(const vec_thread_context_t& ctx,
     const interrupt_source_t align_source = group == 0
         ? interrupt_source_t::flexvec_uram_group_0_align
         : interrupt_source_t::flexvec_uram_group_1_align;
-    if((address & (FLEXVEC_URAM_ALIGNMENT - 1)) != 0) {
+    if((address & (alignment - 1)) != 0) {
         ctx.interrupts->raise(align_source, static_cast<uint32_t>(address));
         return false;
     }
@@ -256,16 +258,44 @@ static bool check_flexvec_group(const vec_thread_context_t& ctx,
     return true;
 }
 
-static bool check_flexvec_strided_access(const vec_thread_context_t& ctx,
-                                         uint64_t address, uint64_t stride)
+// A vector contains eight 32-byte blocks. Compute the physical addresses
+// once so range checks and data transfers always use the same mapping.
+using vec_uram_blocks_t = std::array<uint64_t, VEC_URAM_CHANNEL_COUNT>;
+
+static bool vec_uram_blocks(const vec_thread_context_t& ctx, uint64_t base,
+                            uint8_t sel, vec_uram_blocks_t& blocks)
 {
-    for(size_t channel = 0; channel < VEC_URAM_CHANNEL_COUNT; ++channel) {
-        if(!check_flexvec_group(ctx, address + channel * stride,
-                                channel / 4, VEC_URAM_CHANNEL_BYTES)) {
+    const uint64_t packed = ctx.tcsr->uramChannelStride[sel];
+    const unsigned size = (packed >> 20) & 3;
+    const uint64_t stride = packed & 0xfffff;
+    const uint64_t mbs = ctx.tcsr->vSwizzleMBS[sel];
+    for(size_t i = 0; i < blocks.size(); ++i) {
+        const uint64_t row = i >> size;
+        const uint64_t col = i & ((1u << size) - 1);
+        const uint64_t logical = base + row * stride + col * VEC_URAM_CHANNEL_BYTES;
+        blocks[i] = mbs ? swizzle_addr_raw(logical, mbs) : logical;
+        if(!check_flexvec_group(ctx, blocks[i], i / 4, VEC_URAM_CHANNEL_BYTES)) {
             return false;
         }
     }
     return true;
+}
+
+static bool vec_uram_contiguous(const vec_uram_blocks_t& blocks)
+{
+    for(size_t i = 1; i < blocks.size(); ++i) {
+        if(blocks[i] != blocks[0] + i * VEC_URAM_CHANNEL_BYTES) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool vec_uram_word(const vec_thread_context_t& ctx, uint64_t& address,
+                          uint8_t sel, unsigned bytes)
+{
+    address = swizzle_addr_raw(address, ctx.tcsr->vSwizzleMBS[sel]);
+    return check_flexvec_group(ctx, address, 0, bytes, bytes);
 }
 
 static bool check_flexvec_access(const vec_thread_context_t& ctx,
@@ -299,7 +329,7 @@ static void execute_vec_regular_load(vec_thread_context_t& ctx, const vec_inst_t
         if(global_to_scalar) {
             ctx.s[sd] = inst.rd;
         } else {
-            if(!sparse && !check_flexvec_access(ctx, addr, 1)) {
+            if(!sparse && !vec_uram_word(ctx, addr, sel, sizeof(uint64_t))) {
                 ctx.s[sd] = 0;
                 return;
             }
@@ -319,7 +349,7 @@ static void execute_vec_regular_load(vec_thread_context_t& ctx, const vec_inst_t
         return;
     }
     if(broadcast) {
-        if(!sparse && !check_flexvec_access(ctx, addr, 1)) {
+        if(!sparse && !vec_uram_word(ctx, addr, sel, sizeof(uint32_t))) {
             dst.u32.fill(0);
             return;
         }
@@ -327,13 +357,12 @@ static void execute_vec_regular_load(vec_thread_context_t& ctx, const vec_inst_t
         return;
     }
     if(!sparse) {
-        const uint64_t stride = ctx.tcsr->uramChannelStride[sel];
-        if(!check_flexvec_strided_access(ctx, addr, stride)) {
+        vec_uram_blocks_t blocks;
+        if(!vec_uram_blocks(ctx, addr, sel, blocks)) {
             dst.u32.fill(0);
             return;
         }
-        if(stride == VEC_URAM_CHANNEL_BYTES &&
-           read_dense_vec(ctx.uram, addr, dst)) {
+        if(vec_uram_contiguous(blocks) && read_dense_vec(ctx.uram, blocks[0], dst)) {
             return;
         }
         for(size_t channel = 0; channel < VEC_URAM_CHANNEL_COUNT; ++channel) {
@@ -341,7 +370,7 @@ static void execute_vec_regular_load(vec_thread_context_t& ctx, const vec_inst_t
                 const size_t dst_lane =
                     channel * VEC_LANES_PER_URAM_CHANNEL + lane;
                 dst.u32[dst_lane] = read_u32(
-                    ctx.uram, addr + channel * stride + lane * sizeof(uint32_t));
+                    ctx.uram, blocks[channel] + lane * sizeof(uint32_t));
             }
         }
         return;
@@ -398,7 +427,7 @@ static void execute_vec_regular_store(vec_thread_context_t& ctx, const vec_inst_
     const vec_lane_t& src = read_vec(ctx, vrs1);
 
     if(scalar_source) {
-        if(!sparse && !check_flexvec_access(ctx, addr, 1)) {
+        if(!sparse && !vec_uram_word(ctx, addr, sel, sizeof(uint64_t))) {
             return;
         }
         const uint64_t value = ctx.s[vrs1 & 0x7];
@@ -408,12 +437,11 @@ static void execute_vec_regular_store(vec_thread_context_t& ctx, const vec_inst_
     }
 
     if(!sparse) {
-        const uint64_t stride = ctx.tcsr->uramChannelStride[sel];
-        if(!check_flexvec_strided_access(ctx, addr, stride)) {
+        vec_uram_blocks_t blocks;
+        if(!vec_uram_blocks(ctx, addr, sel, blocks)) {
             return;
         }
-        if(stride == VEC_URAM_CHANNEL_BYTES &&
-           write_dense_vec(ctx.uram, addr, src)) {
+        if(vec_uram_contiguous(blocks) && write_dense_vec(ctx.uram, blocks[0], src)) {
             return;
         }
         for(size_t channel = 0; channel < VEC_URAM_CHANNEL_COUNT; ++channel) {
@@ -421,7 +449,7 @@ static void execute_vec_regular_store(vec_thread_context_t& ctx, const vec_inst_
                 const size_t src_lane =
                     channel * VEC_LANES_PER_URAM_CHANNEL + lane;
                 write_u32(ctx.uram,
-                          addr + channel * stride + lane * sizeof(uint32_t),
+                          blocks[channel] + lane * sizeof(uint32_t),
                           src.u32[src_lane]);
             }
         }
@@ -441,13 +469,17 @@ static void execute_vec_regular_masked_store(vec_thread_context_t& ctx, const ve
     uint64_t addr = inst.rd + vec_iter_value(vec_select_iter(*ctx.tcsr, true, sel), ctx.coord);
     const vec_lane_t& src = read_vec(ctx, vrs1);
 
-    if(!sparse && !check_flexvec_access(ctx, addr, 2)) {
+    vec_uram_blocks_t blocks;
+    if(!sparse && !vec_uram_blocks(ctx, addr, sel, blocks)) {
         return;
     }
 
     for(size_t lane = 0; lane < src.u32.size(); lane++) {
         if(mask_lane(ctx, s2, lane)) {
-            write_linear(ctx, sparse, addr + lane * sizeof(uint32_t), src.u32[lane]);
+            const uint64_t lane_addr = sparse ? addr + lane * sizeof(uint32_t)
+                : blocks[lane / VEC_LANES_PER_URAM_CHANNEL]
+                    + (lane % VEC_LANES_PER_URAM_CHANNEL) * sizeof(uint32_t);
+            write_linear(ctx, sparse, lane_addr, src.u32[lane]);
         }
     }
 }
@@ -808,13 +840,14 @@ static void execute_vec_scalar(vec_thread_context_t& ctx, const vec_inst_t& inst
         ctx.s[fields.sd] = vec_outer_coord_value(ctx.coord, fields.selector);
         return;
     case vec_scalar_op_t::get_s:
-        ctx.s[fields.sd] = vec_iter_value(
-            vec_select_iter(*ctx.tcsr, false, fields.selector), ctx.coord);
+    case vec_scalar_op_t::get_v: {
+        const bool vector = fields.op == vec_scalar_op_t::get_v;
+        const uint8_t sel = fields.selector;
+        const uint64_t logical = vec_iter_value(vec_select_iter(*ctx.tcsr, vector, sel), ctx.coord);
+        const uint64_t mbs = vector ? ctx.tcsr->vSwizzleMBS[sel] : ctx.tcsr->sSwizzleMBS[sel];
+        ctx.s[fields.sd] = swizzle_addr_raw(logical, mbs);
         return;
-    case vec_scalar_op_t::get_v:
-        ctx.s[fields.sd] = vec_iter_value(
-            vec_select_iter(*ctx.tcsr, true, fields.selector), ctx.coord);
-        return;
+    }
     case vec_scalar_op_t::bitwise:
         ctx.s[fields.sd] = execute_vec_bitwise_lut<uint64_t>(src1, src2, fields.logic_lut);
         return;

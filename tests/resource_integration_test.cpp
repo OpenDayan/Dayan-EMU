@@ -94,6 +94,19 @@ public:
         assert(read(core, RESOURCE_TOKEN_EXT) == role);
     }
 
+    void test_vec_layout_tcsrs()
+    {
+        // Exercise the instruction decoder, width masks and bank storage.
+        for(uint16_t id = 65; id <= 76; ++id) {
+            const uint64_t reset = id < 69 ? 32 : 0;
+            const uint64_t value = id < 69 ? 0x300200 : 0xf50300 + id - 69;
+            assert(read(0, id, DAYAN_UNIT_VEC) == reset);
+            write(0, id, value | (~uint64_t{0} << (id < 69 ? 22 : 24)), DAYAN_UNIT_VEC);
+            assert(read(0, id, DAYAN_UNIT_VEC) == value);
+            write(0, id, reset, DAYAN_UNIT_VEC);
+        }
+    }
+
     void test_macro_convert_rne()
     {
         constexpr uint64_t source = 0x1000;
@@ -263,6 +276,7 @@ int main()
 {
     alarm(30);
     resource_core_test_t test;
+    test.test_vec_layout_tcsrs();
     test.test_macro_convert_rne();
     test.test_phase_reuse();
     test.test_mmu_resource_chain();

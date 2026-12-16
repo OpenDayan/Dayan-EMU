@@ -100,7 +100,7 @@ $(BUILD_DIR)/vec_minmax_execution_test: vec_minmax_execution_test.cpp ../emu/vec
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/vec.cpp ../utils/interrupt.cpp $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/vec_channel_stride_test: vec_channel_stride_test.cpp ../emu/vec.cpp ../utils/interrupt.cpp ../include/vec.hpp
+$(BUILD_DIR)/vec_channel_stride_test: vec_channel_stride_test.cpp ../emu/vec.cpp ../utils/interrupt.cpp ../include/vec.hpp ../include/swizzle.hpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../include $< ../emu/vec.cpp ../utils/interrupt.cpp $(LDFLAGS) -o $@
 
