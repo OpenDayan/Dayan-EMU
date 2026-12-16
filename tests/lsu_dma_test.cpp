@@ -355,10 +355,19 @@ void test_tensor_uram_windows(std::vector<uint8_t>& dram) {
     assert(std::equal(source.begin(), source.end(),
                       uram[1].data() + remote_offset));
 
-    const uint64_t unmapped_gap =
+    const uint64_t after_core2 =
         kTensorUramBase + 2 * kTensorUramStride + kUramSize;
-    assert(!lsu.execute_dma_once(&control, unmapped_gap, local_offset,
-                                 true, false));
+    if(kUramSize == kTensorUramStride) {
+        // Full windows abut. The first byte after core 2 belongs to core 3.
+        std::copy(source.begin(), source.end(), uram[3].data());
+        std::fill_n(uram[0].data() + local_offset, source.size(), 0);
+        assert(lsu.execute_dma_once(&control, after_core2, local_offset, true, false));
+        assert(std::equal(source.begin(), source.end(), uram[0].data() + local_offset));
+    } else {
+        assert(!lsu.execute_dma_once(&control, after_core2, local_offset, true, false));
+    }
+    const uint64_t after_cluster = kTensorUramBase + windows.size() * kTensorUramStride;
+    assert(!lsu.execute_dma_once(&control, after_cluster, local_offset, true, false));
 }
 
 void test_mmu_dram_translation(std::vector<uint8_t>& uram,

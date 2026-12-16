@@ -32,6 +32,16 @@ if (( ! device_tests )); then
     fi
 fi
 work=${DAYAN_SIM_BUILD_DIR:-"$root/build/release$build_variant"}
+# QEMU, the embedded model and firmware all consume the same per-core size.
+# Keep each explicit capacity in a separate build tree, even for custom paths.
+case "${DAYAN_SIM_URAM_KIB:-}" in
+    '') ;;
+    768|1536|2048)
+        work+="-uram${DAYAN_SIM_URAM_KIB}k"
+        build_variant+="-uram${DAYAN_SIM_URAM_KIB}k"
+        ;;
+    *) echo "DAYAN_SIM_URAM_KIB must be 768, 1536 or 2048" >&2; exit 2 ;;
+esac
 output=${DAYAN_SIM_OUTPUT_DIR:-"$root/build/dist"}
 qemu_source=${QEMU_DIR:-"$root/deps/QEMU"}
 dayan_source=${DAYAN_BASE_DIR:-"$root/deps/dayan-base"}
@@ -57,6 +67,12 @@ qemu_ref=$(git -C "$qemu_source" rev-parse HEAD)
 qemu_tree="$work/qemu-$qemu_ref"
 if [[ ! -f "$qemu_tree/configure" ]]; then
     git -C "$qemu_source" worktree add --force --detach "$qemu_tree" "$qemu_ref"
+    if [[ -n ${DAYAN_SIM_URAM_KIB:-} ]]; then
+        # Only edit the generated, capacity-specific worktree. The address
+        # window stride stays at 2 MiB for every physical capacity.
+        sed -i -E "s/^(#define DAYAN_V0_URAM_SIZE +).*/\1$((DAYAN_SIM_URAM_KIB * 1024))/" \
+            "$qemu_tree/include/hw/riscv/dayan-memory.h"
+    fi
 fi
 if [[ ! -f "$qemu_tree/system/dayan-embedded/platform.c" ]]; then
     echo "QEMU revision $qemu_ref lacks embedded Dayan support" >&2
@@ -83,6 +99,10 @@ fi
 unexport_build_flags=(env -u CC -u CXX -u AR -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     -u CROSS_COMPILE -u BUILD_TYPE)
 uram_size=$(awk '$2 == "DAYAN_V0_URAM_SIZE" { print $3 }' "$qemu_tree/include/hw/riscv/dayan-memory.h")
+if [[ -n ${DAYAN_SIM_URAM_KIB:-} ]] && (( uram_size != DAYAN_SIM_URAM_KIB * 1024 )); then
+    echo "Incorrect QEMU URAM capacity in $qemu_tree" >&2
+    exit 1
+fi
 device_config=(HARTS=8 "URAM_SIZE=$uram_size")
 base_targets=(host-driver)
 emu_targets=(embedded-libs)
@@ -215,6 +235,7 @@ fi
 printf 'Dayan %s simulator %s\nrvtng-cmodel %s\nQEMU %s\ndayan-base %s\n' \
     "$simulator_kind" "$version" "$(git -C "$root" rev-parse HEAD)" "$qemu_ref" \
     "$(git -C "$dayan_base" rev-parse HEAD)" > "$package/VERSION"
+printf 'URAM per core %d KiB\n' "$((uram_size / 1024))" >> "$package/VERSION"
 "$package/dayan-sim" --help > /dev/null
 "$package/dayan-sim" --version
 "${gdb_environment[@]}" "$package/gdb-multiarch" --data-directory="$package/gdb-data" \

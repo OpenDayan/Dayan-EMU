@@ -138,7 +138,12 @@ void check_reduction_and_range()
     accept("offset stores cannot cross context bounds", inst, control, false,
            interrupt_source_t::neovec_uram_store_range);
     inst = macro(0);
-    inst.rs1 = DAYAN_V0_URAM_SIZE;
+    // A base of 2 MiB aliases zero in the 21-bit address window. Start
+    // at the last aligned beat and extend the load by one FP32 element.
+    inst.rs1 = DAYAN_V0_URAM_SIZE - 32;
+    control.dim0 = 7;
+    accept("last full beat fits", inst, control);
+    control.dim0 = 8;
     accept("load bounds remain enforced", inst, control, false,
            interrupt_source_t::neovec_uram_lda_range);
 }

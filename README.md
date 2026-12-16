@@ -14,6 +14,18 @@ make PERF_SIM=1 sim  # 性能版，build/release-perf/package/
 
 可用 `JOBS=8` 调整构建并发数。本地发布产物在 `build/dist/`。GitLab 标签流水线发布功能包、带 `-perf-` 标记的性能包及各自的 SHA-256 校验文件。性能配置 JSON 随性能包附带，也可以从 Release 单独下载。解压后可直接在包内运行 `./dayan-sim`。
 
+### URAM 容量与 FlexVec
+
+`make sim` 和 `make device-tests` 默认使用 QEMU 定义的每核 URAM 容量，当前为 768 KiB。设置 `DAYAN_SIM_URAM_KIB` 可选择 768、1536 或 2048 KiB。Full 自 v0.9.0 起使用 2048 KiB。构建脚本仅在独立的构建工作树中调整 QEMU 容量，CModel、HAL 和固件同步使用该值。核间地址步长始终为 2 MiB。容量选项只改变存储容量，计算吞吐仍由性能配置决定。
+
+```sh
+DAYAN_SIM_URAM_KIB=2048 make sim
+./build/release-uram2048k/package/dayan-sim --version
+DAYAN_SIM_URAM_KIB=2048 make device-tests DEVICE_TESTS=VEC/vec_uram_layout_test
+```
+
+FlexVec 的 TCSR 65–68 用低 20 位保存字节步长，高两位依次选择 32、64、128、256 B 行宽。TCSR 69–72 和 73–76 分别为四个 s、四个 v 迭代器的 24 位 `SwizzleMBS`，复位为零。原有 20 位步长写法仍按 32 B 行宽访问。向量读写和带选择器的掩码写在加上基址、迭代值和行列偏移后逐个 32 B 块重排。无选择器的掩码读保持连续访问。
+
 ## 配置文件
 
 性能版通过 `RVT_PERF_PROFILE` 加载一个 JSON 文件。不设置时使用内置默认值。根对象需声明 `"schema_version": 2`，`scheduler`、`mat` 和 `macro` 可省略。所有性能参数在 JSON 中设置。加载器会拒绝旧版本、重复字段、未知字段和越界值。

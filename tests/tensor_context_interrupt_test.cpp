@@ -31,7 +31,7 @@ void test_context_encoding()
 {
     const auto defaults = DAYAN::tensor_context_snapshot_t::defaults();
     const uint64_t expected =
-        (uint64_t{24} << 8) |
+        (uint64_t{DAYAN_V0_URAM_SIZE / 32768} << 8) |
         (uint64_t{8} << 16) |
         (uint64_t{8} << 26) |
         (uint64_t{1} << 36) |
@@ -53,7 +53,7 @@ void test_context_encoding()
     assert(decoded.uram_range.contains(decoded.uram_range.begin(), 32));
     assert(!decoded.uram_range.contains(decoded.uram_range.end(), 1));
 
-    const DAYAN::uram_range_t oversized_window{0, 48};
+    const DAYAN::uram_range_t oversized_window{0, 255};
     assert(oversized_window.contains(DAYAN_V0_URAM_SIZE - 32, 32));
     assert(!oversized_window.contains(DAYAN_V0_URAM_SIZE - 32, 64));
     assert(!oversized_window.contains(DAYAN_V0_URAM_SIZE));
@@ -168,7 +168,7 @@ void test_queued_context_snapshot()
     after.context = context.snapshot();
 
     assert(before.context.uram_range.lo == 0);
-    assert(before.context.uram_range.hi == 24);
+    assert(before.context.uram_range.end() == DAYAN_V0_URAM_SIZE);
     assert(before.context.lsu_tmap.base == 0);
     assert(context_write.context_write);
     assert(context_write.context.encode() == updated.encode());
