@@ -171,7 +171,9 @@ mkdir "$package/firmware/sources"
 git -C "$dayan_base" ls-files -z -- device | tar -C "$dayan_base" --null -T - -cf - \
     | tar -C "$package/firmware/sources" -xf -
 printf '%s\n' "$dayan_base/device" > "$package/firmware/sources/build-path"
-install -m 644 "$dayan_base/build/host/driver/libDayanRuntime.so" "$package/lib/"
+runtime_soname=$(readlink "$dayan_host_libs/libDayanRuntime.so")
+install -m 644 "$dayan_host_libs/$runtime_soname" "$package/lib/"
+ln -s "$runtime_soname" "$package/lib/libDayanRuntime.so"
 install -m 644 "$root/README.md" "$root/README-perf-arch.md" "$package/"
 if (( perf_sim )); then
     touch "$package/PERF_SIM"
