@@ -6,7 +6,7 @@ stages:
 default:
   tags:
     - k3s
-  image: "$CI_REGISTRY/rvnpu/npu-env:ci-2026.09.09"
+  image: "$CI_REGISTRY/rvnpu/npu-env:ci-2026.12.17"
 
 .dayan-sim-matrix:
   parallel:
